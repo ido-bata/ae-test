@@ -1,0 +1,7 @@
+{
+  "specs": ["examples/consumer/real-host/**/*.spec.mjs"],
+  "host": "real",
+  "resultsDir": "/tmp/ae-test-rc-results",
+  "baselineDir": "/tmp/ae-test-rc-baseline",
+  "installDir": "/Users/rebui/.ae-a8n-verify/Adobe After Effects 2027"
+}
