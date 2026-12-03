@@ -393,6 +393,42 @@ export class TestFixture {
       for (const capture of collectPanelCaptures(session.artifactsDir, this.#info.outputDir)) {
         artifacts.push(capture);
       }
+      // Evidence-index artifacts (#157): screen stills, recordings and
+      // render refs the index already accounts for, projected with their
+      // consumer kind so Channel S can never be mistaken for a render.
+      // Paths already collected (render outputs, panel captures) are
+      // skipped — the index references the same files, it does not copy.
+      const seen = new Set(artifacts.map((artifact) => resolve(artifact.path)));
+      // Hosts without the evidence surface (older ae-a8n, fakes) have no
+      // index to project — absence is honest, not an error.
+      const evidenceApi = (
+        session as { evidence?: { consumerArtifacts(): readonly {
+          name: string; path: string; bytes: number | null;
+          kind: Artifact["kind"]; absolutePath?: string;
+        }[] } }
+      ).evidence;
+      for (const entry of evidenceApi?.consumerArtifacts() ?? []) {
+        if (entry.absolutePath === undefined) {
+          continue;
+        }
+        const absolute = resolve(entry.absolutePath);
+        if (seen.has(absolute)) {
+          continue;
+        }
+        seen.add(absolute);
+        let bytes = 0;
+        try {
+          bytes = statSync(absolute).size;
+        } catch {
+          continue; // recorded but unreadable — the index still cites it
+        }
+        artifacts.push({
+          name: `evidence/${entry.name}`,
+          path: absolute,
+          bytes,
+          kind: entry.kind,
+        });
+      }
     }
     return artifacts;
   }
