@@ -75,7 +75,25 @@ export {
   findConfigFile,
   loadConfigFile,
 } from "./config.js";
-export type { AeTestConfig, AeTestHost, LoadedConfig } from "./config.js";
+export type { AeTestCircuitBreakerConfig, AeTestConfig, AeTestHost, LoadedConfig } from "./config.js";
+
+export {
+  DEFAULT_CIRCUIT_BREAKER_LIMITS,
+  circuitBreakerLimitsFromConfig,
+  createSuiteCircuitBreaker,
+  defaultFactsForFault,
+} from "./circuit-breaker.js";
+export type {
+  BudgetSnapshot,
+  CircuitBreakerLimits,
+  ContinuationDecision,
+  ContinuationReasonCode,
+  ContinuationVerdict,
+  EnvironmentDamageFacts,
+  EnvironmentDamageInput,
+  EnvironmentFault,
+  SuiteCircuitBreaker,
+} from "./circuit-breaker.js";
 
 export { HostNotOwnedError, TestContextRevokedError, TestFixture } from "./fixture.js";
 export type { FixtureOptions } from "./fixture.js";

@@ -41,11 +41,22 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 | `AE_TEST_VERSION` | パッケージ version 定数 |
 | `DEFAULT_TIMEOUT_MS`, `DEFAULT_RESULTS_DIR`, `DEFAULT_BASELINE_DIR` | 既定値の公開定数 |
 
+### Circuit breaker（#149）
+
+| 名前 | 役割 |
+| --- | --- |
+| `createSuiteCircuitBreaker(limits?)` | 環境破損に対する suite 継続判定（`continue` / `blocked` / `abort`）。runner への配線は #150 |
+| `circuitBreakerLimitsFromConfig(config)` | `AeTestConfig.circuitBreaker` を既定値へ merge |
+| `defaultFactsForFault(fault)` | fault 分類ごとの保守的な初期 facts（証拠ではない） |
+| `DEFAULT_CIRCUIT_BREAKER_LIMITS` | 上限・予算の既定値定数 |
+| 型 `EnvironmentFault` / `EnvironmentDamageFacts` / `EnvironmentDamageInput` / `ContinuationDecision` / `ContinuationVerdict` / `ContinuationReasonCode` / `BudgetSnapshot` / `SuiteCircuitBreaker` / `CircuitBreakerLimits` / `AeTestCircuitBreakerConfig` | 判定モデルの契約型。判定表と既定値の根拠は `docs/circuit-breaker.md` |
+
 ### 設定・discovery
 
 `CONFIG_FILE_NAME`（`ae-test.config.json`）、`DEFAULT_SPEC_PATTERNS`、
 `loadConfigFile` / `findConfigFile` / `discoverSpecs`、型 `AeTestConfig` /
-`AeTestHost` / `LoadedConfig` / `ConfigError`。
+`AeTestHost` / `LoadedConfig` / `ConfigError`。`AeTestConfig.circuitBreaker`
+は circuit breaker の上限・予算を部分上書きする（`docs/circuit-breaker.md`）。
 
 ### Conformance
 
