@@ -42,6 +42,8 @@ export type {
   PanelExpectationTarget,
 } from "./panel-expect.js";
 export { EvidenceContext, EvidenceError } from "./evidence.js";
+export { WorkspaceExpectation } from "./workspace-expect.js";
+export type { WorkspaceExpectationTarget } from "./workspace-expect.js";
 export type { EvidenceChannel } from "./evidence.js";
 export type { ImageComparisonOptions, ImageDifference } from "./image.js";
 
