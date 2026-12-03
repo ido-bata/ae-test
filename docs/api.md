@@ -24,6 +24,7 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 | `skip(title, fn, options?)` | skip 登録 |
 | `expect(value)` | `toBe` / `toEqual` / `toMatchObject` / `rejects` 等の assertion |
 | `expectFrame(frame)` | spec context 経由では `SnapshotStore` 不要。単体 export は `expectFrame(frame, snapshots)` で `SnapshotStore` を取る（通常は context のものを使う） |
+| `expectPanel(panel)` | `ae.panel(locator)` の handle に対する assertion。`toHaveSize({width,height},{tolerancePx?})` は OS 観測 frame を明示 tolerance で比較、`toMatchSnapshot(name, options?)` は capture original を baseline 比較する。baseline は render と別の `<envKey>/gui/` namespace、capture provenance（vehicle・geometry・backingScale・occlusion・leakage）は `panel-captures/*.json` attachment に記録される。`measure`/`capture` の refusal・unsupported・unavailable は成功に変換されず理由付きで fail する |
 | `toMatchObject` | 部分構造一致 assertion |
 | `AssertionError`, `AsyncExpectation` | assertion の error 型・awaitable ラッパ |
 | `TestContext`, `TestInfo`, `Fixture`, `RenderedFrame` 等の型 | spec が受け取る context の型。`types.ts` 由来の `TestDeclaration` / `TestResult` / `TestStatus` / `TestFailure` / `TestFn` / `RunSummary` / `SessionFacts` / `Artifact` / `FixtureDigest` / `ConformanceExpectation` と、options 型 `TestOptions` / `FixtureOptions` / `SnapshotStoreOptions` / `RunOptions` / `ImageComparisonOptions`、結果型 `ImageDifference` も契約対象 |
@@ -74,7 +75,7 @@ breaking change として扱う。
 | 対象 | 形式 |
 | --- | --- |
 | `ae-test.config.json` | `AeTestConfig` の JSON。未知 key・型不一致は exit 2 |
-| baseline tree | `<baselineDir>/<environment>/<test id>--<name>.{sha256,png}`。environment key は transport kind +（fake 以外の transport では）OS/arch、さらに host が version を報告した時だけ AE version/build を含み、`[^a-zA-Z0-9._-]` は `-` に潰される。旧 `<resultsDir>/__snapshots__/` は read-only fallback |
+| baseline tree | `<baselineDir>/<environment>/<test id>--<name>.{sha256,png}`。GUI capture（`expectPanel().toMatchSnapshot`）は同じ environment key の下の `gui/` サブディレクトリに分離され、render baseline と混同しない。environment key は transport kind +（fake 以外の transport では）OS/arch、さらに host が version を報告した時だけ AE version/build を含み、`[^a-zA-Z0-9._-]` は `-` に潰される。旧 `<resultsDir>/__snapshots__/` は read-only fallback |
 | `report.json` | `ae-test.report/v1`。`RunSummary` の JSON serialization。run 中は各 result ごとに `partial: true` 付きで逐次更新され、最終 write で `partial` が外れる。crash 時に残るのは最後の partial snapshot。`circuitBreaker` に suite circuit breaker の最終 budget snapshot、環境破損を起こした/停止させた result に `continuation`（判定 decision）を持つ（#149/#150、`docs/circuit-breaker.md`） |
 | `conformance.json` | `ae-test.conformance/v1`（`--conformance` 時のみ） |
 | `<test id>/diffs/*.diff.json` | `ae-test.image-diff/v1`。失敗した画像比較の診断 |
