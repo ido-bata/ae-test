@@ -1,0 +1,9 @@
+{
+  "specs": ["real-host/panel.spec.mjs"],
+  "host": "real",
+  "hostScript": "real-host/panel-host.jsx",
+  "resultsDir": ".ae-test-results/panel",
+  "baselineDir": "__snapshots__/panel",
+  "projectsDir": "fixtures",
+  "installDir": "/Applications/Adobe After Effects 2026"
+}
