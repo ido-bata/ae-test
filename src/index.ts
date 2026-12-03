@@ -34,6 +34,8 @@ export {
 export { SnapshotStore } from "./snapshot.js";
 export type { SnapshotStoreOptions } from "./snapshot.js";
 export { PanelExpectation } from "./panel-expect.js";
+export { InputExpectation } from "./input-expect.js";
+export type { InputExpectationTarget } from "./input-expect.js";
 export type {
   PanelCaptureProvenance,
   PanelExpectationOptions,

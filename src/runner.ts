@@ -40,6 +40,7 @@ import {
   type FixtureOptions,
 } from "./fixture.js";
 import { DEFAULT_TIMEOUT_MS, clearRegistry, projectRelative, setDeclaringFile } from "./registry.js";
+import { InputExpectation } from "./input-expect.js";
 import { SnapshotStore } from "./snapshot.js";
 import {
   FAKE_TRANSPORT_KIND,
@@ -737,6 +738,12 @@ async function runOne(
           }),
           () => fixture.revoked,
         );
+      },
+      expectInput: (input) => {
+        if (fixture.revoked) {
+          throw new TestContextRevokedError();
+        }
+        return guardContext(new InputExpectation(input), () => fixture.revoked);
       },
       expect,
     };
