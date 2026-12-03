@@ -21,6 +21,10 @@ From npm, as one exact published version:
 lockfile entry that does not match the version, or a leftover sibling
 checkout entry.
 
+## Capability integration
+
+The exact npm pin is not a guarantee that every exported GUI operation is enabled or verified. [Consumer integration tasks](specs/consumer-integration/tasks.md) define per-capability contract and real-host gates; do not make unrelated GUI acceptance a prerequisite for runner recovery.
+
 ## Bumping
 
 ```bash
