@@ -7,6 +7,7 @@
 
 import type { AfterEffects, RenderedFrame, TraceEvent } from "@ido-bata/ae-a8n";
 
+import type { BudgetSnapshot, ContinuationDecision } from "./circuit-breaker.js";
 import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./expect.js";
 
 /**
@@ -113,6 +114,13 @@ export type TestResultExtras = {
   readonly cleanup?: CleanupOutcome;
   /** Why a "blocked" test was not run. */
   readonly blockedReason?: string;
+  /**
+   * The suite circuit breaker's continuation decision, recorded independently
+   * of the test's own result: on the result whose environment damage triggered
+   * the assessment, and on every test blocked by the halt that decision (or
+   * an earlier one) caused. Absent on ordinary results.
+   */
+  readonly continuation?: ContinuationDecision;
 };
 
 /** A project fixture this test resolved, and the bytes it had when it did. */
@@ -228,6 +236,13 @@ export type RunSummary = {
   readonly conformanceOk?: boolean;
   /** True when filters (or empty spec files) selected zero tests to run. */
   readonly noTestsSelected?: boolean;
+  /**
+   * Suite circuit-breaker budget state at the end of the run (Issue #149):
+   * consecutive damage, total recoveries, recovery time and the limits in
+   * force. Present on every run — a clean suite reports zeroes, which is
+   * itself the evidence that no recovery budget was consumed.
+   */
+  readonly circuitBreaker?: BudgetSnapshot;
 };
 
 export type { RenderedFrame, TraceEvent };
