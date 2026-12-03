@@ -101,3 +101,44 @@ is not a test failure.
 A fake-host green proves the harness works; only a real-host run is
 evidence about After Effects. See the repository's `docs/verification.md`
 for what each evidence level means.
+
+## Real After Effects — panel lane
+
+`ae-test.panel.config.json` + `real-host/panel.spec.mjs` are the
+packed-consumer panel vertical slice (ae-test #153): a resizable ScriptUI
+palette is shown through an ae-a8n extension host script, then identified,
+measured (`expectPanel().toHaveSize`), captured and snapshot-compared
+(`toMatchSnapshot`, stored under `__snapshots__/panel/<env>/gui/`),
+resized and restored through `ae.panel()`. GUI baselines live in a `gui/`
+subdirectory so they can never collide with render baselines.
+
+### Setup
+
+```bash
+# Build the host script that declares the fixture's extension methods:
+npx ae-a8n extension build \
+  --extension real-host/panel-extension.mjs \
+  --out real-host/panel-host.jsx
+
+npm run test:real -- --config ae-test.panel.config.json --update-snapshots
+npm run test:real -- --config ae-test.panel.config.json
+```
+
+(`ae-test` accepts `--config` directly too:
+`npx ae-test --config ae-test.panel.config.json`.)
+
+### Panel-lane notes
+
+- **AX windows appear late.** After Effects vends no AX windows until the
+  app has been frontmost (ae-a8n #406/#322); the spec activates the app and
+  polls `identify()` for up to four minutes before giving up. On hosts
+  where AX never populates, `identify` fails honestly — that is an
+  ae-a8n/platform limitation, not a silent skip.
+- **ScriptUI chrome.** `Window.size` is the client area; the OS frame adds
+  the palette title bar (~24px on macOS). `expectPanel().toHaveSize`
+  asserts the OS frame, so expected sizes include the chrome — while
+  `ae.panel().resize()` addresses the OS frame directly and the requested
+  size is the measured size.
+- **Verified on:** AE 26.5.3x9 (macOS arm64), ae-test packed tarball,
+  ae-a8n 0.7.0. Unverified: Windows/Linux panel resolution, DPI != 100%
+  scaling, occluded-panel captures.
