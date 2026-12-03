@@ -390,6 +390,45 @@ export class TestFixture {
       for (const frame of collectRenders(session.artifactsDir, this.#info.outputDir)) {
         artifacts.push(frame);
       }
+      for (const capture of collectPanelCaptures(session.artifactsDir, this.#info.outputDir)) {
+        artifacts.push(capture);
+      }
+      // Evidence-index artifacts (#157): screen stills, recordings and
+      // render refs the index already accounts for, projected with their
+      // consumer kind so Channel S can never be mistaken for a render.
+      // Paths already collected (render outputs, panel captures) are
+      // skipped — the index references the same files, it does not copy.
+      const seen = new Set(artifacts.map((artifact) => resolve(artifact.path)));
+      // Hosts without the evidence surface (older ae-a8n, fakes) have no
+      // index to project — absence is honest, not an error.
+      const evidenceApi = (
+        session as { evidence?: { consumerArtifacts(): readonly {
+          name: string; path: string; bytes: number | null;
+          kind: Artifact["kind"]; absolutePath?: string;
+        }[] } }
+      ).evidence;
+      for (const entry of evidenceApi?.consumerArtifacts() ?? []) {
+        if (entry.absolutePath === undefined) {
+          continue;
+        }
+        const absolute = resolve(entry.absolutePath);
+        if (seen.has(absolute)) {
+          continue;
+        }
+        seen.add(absolute);
+        let bytes = 0;
+        try {
+          bytes = statSync(absolute).size;
+        } catch {
+          continue; // recorded but unreadable — the index still cites it
+        }
+        artifacts.push({
+          name: `evidence/${entry.name}`,
+          path: absolute,
+          bytes,
+          kind: entry.kind,
+        });
+      }
     }
     return artifacts;
   }
@@ -452,6 +491,12 @@ function collectRenders(root: string, base: string): Artifact[] {
     for (const entry of entries) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) {
+        // `panels/` holds GUI captures (`ae.panel().capture()`), not AE
+        // renders — a different evidence channel that must not be
+        // reported under the "render" kind (#152).
+        if (dir === root && entry.name === "panels") {
+          continue;
+        }
         walk(path);
       } else if (entry.name.toLowerCase().endsWith(".png")) {
         try {
@@ -474,4 +519,41 @@ function collectRenders(root: string, base: string): Artifact[] {
 
 function relativeArtifactName(path: string, base: string): string {
   return path.startsWith(base) ? path.slice(base.length + 1) : basename(path);
+}
+
+/**
+ * GUI captures (`ae.panel().capture()`) land under `<artifactsDir>/panels/`
+ * — a different evidence channel from renders, reported as attachments so
+ * the report never labels a screenshot an AE render (#152).
+ */
+function collectPanelCaptures(root: string, base: string): Artifact[] {
+  const panelsDir = join(root, "panels");
+  const found: Artifact[] = [];
+  const walk = (dir: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(path);
+      } else if (entry.name.toLowerCase().endsWith(".png")) {
+        try {
+          found.push({
+            name: relativeArtifactName(path, base),
+            path,
+            bytes: statSync(path).size,
+            kind: "attachment",
+          });
+        } catch {
+          // Same vanish-between-list-and-stat tolerance as collectRenders.
+        }
+      }
+    }
+  };
+  walk(panelsDir);
+  return found;
 }

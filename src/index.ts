@@ -33,6 +33,20 @@ export {
 } from "./expect.js";
 export { SnapshotStore } from "./snapshot.js";
 export type { SnapshotStoreOptions } from "./snapshot.js";
+export { PanelExpectation } from "./panel-expect.js";
+export { InputExpectation } from "./input-expect.js";
+export type { InputExpectationTarget } from "./input-expect.js";
+export { TimelineExpectation } from "./timeline-expect.js";
+export type { TimelineExpectationTarget } from "./timeline-expect.js";
+export type {
+  PanelCaptureProvenance,
+  PanelExpectationOptions,
+  PanelExpectationTarget,
+} from "./panel-expect.js";
+export { EvidenceContext, EvidenceError } from "./evidence.js";
+export { WorkspaceExpectation } from "./workspace-expect.js";
+export type { WorkspaceExpectationTarget } from "./workspace-expect.js";
+export type { EvidenceChannel } from "./evidence.js";
 export type { ImageComparisonOptions, ImageDifference } from "./image.js";
 
 export {
@@ -75,7 +89,25 @@ export {
   findConfigFile,
   loadConfigFile,
 } from "./config.js";
-export type { AeTestConfig, AeTestHost, LoadedConfig } from "./config.js";
+export type { AeTestCircuitBreakerConfig, AeTestConfig, AeTestHost, LoadedConfig } from "./config.js";
+
+export {
+  DEFAULT_CIRCUIT_BREAKER_LIMITS,
+  circuitBreakerLimitsFromConfig,
+  createSuiteCircuitBreaker,
+  defaultFactsForFault,
+} from "./circuit-breaker.js";
+export type {
+  BudgetSnapshot,
+  CircuitBreakerLimits,
+  ContinuationDecision,
+  ContinuationReasonCode,
+  ContinuationVerdict,
+  EnvironmentDamageFacts,
+  EnvironmentDamageInput,
+  EnvironmentFault,
+  SuiteCircuitBreaker,
+} from "./circuit-breaker.js";
 
 export { HostNotOwnedError, TestContextRevokedError, TestFixture } from "./fixture.js";
 export type { FixtureOptions } from "./fixture.js";

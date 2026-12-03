@@ -8,6 +8,7 @@
  * the worker boundary in `ae-farm`, not this loop.
  */
 
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,6 +17,16 @@ import type { AfterEffects, HostTransport } from "@ido-bata/ae-a8n";
 
 import { expect, expectFrame } from "./expect.js";
 import {
+  PanelExpectation,
+  type PanelCaptureProvenance,
+} from "./panel-expect.js";
+import {
+  createSuiteCircuitBreaker,
+  type ContinuationDecision,
+  type EnvironmentDamageInput,
+} from "./circuit-breaker.js";
+import type { CircuitBreakerLimits } from "./circuit-breaker.js";
+import {
   environmentBlockReason,
   loadCapabilityCatalog,
   writeConformanceReport,
@@ -23,6 +34,8 @@ import {
   type ConformanceRunOptions,
 } from "./conformance.js";
 import { guardContext, guardSession } from "./context-guard.js";
+import { EvidenceContext } from "./evidence.js";
+import { WorkspaceExpectation } from "./workspace-expect.js";
 import {
   HostNotOwnedError,
   TestContextRevokedError,
@@ -30,6 +43,8 @@ import {
   type FixtureOptions,
 } from "./fixture.js";
 import { DEFAULT_TIMEOUT_MS, clearRegistry, projectRelative, setDeclaringFile } from "./registry.js";
+import { InputExpectation } from "./input-expect.js";
+import { TimelineExpectation } from "./timeline-expect.js";
 import { SnapshotStore } from "./snapshot.js";
 import {
   FAKE_TRANSPORT_KIND,
@@ -108,6 +123,12 @@ export type RunOptions = {
   readonly drainTimeoutMs?: number;
   /** Write ae-devtools-schema conformance evidence for this run. */
   readonly conformance?: ConformanceRunOptions;
+  /**
+   * Suite circuit-breaker limits (Issue #149/#150). Partial overrides of
+   * DEFAULT_CIRCUIT_BREAKER_LIMITS; the CLI fills this from
+   * `ae-test.config.json`'s `circuitBreaker` key.
+   */
+  readonly circuitBreaker?: Partial<CircuitBreakerLimits>;
 };
 
 /**
@@ -281,6 +302,9 @@ export async function run(options: RunOptions): Promise<RunSummary> {
 
   const resultsDir = resolve(options.resultsDir ?? DEFAULT_RESULTS_DIR);
   const reportPath = join(resultsDir, "report.json");
+  // One id per run, echoed onto every test's evidence index so captures,
+  // recordings, trace rows and render outputs join on a shared identity.
+  const runId = randomUUID();
   // Pre-0.2 baselines lived inside the results directory. They are still read
   // as a fallback so an existing suite keeps working until its baselines are
   // re-recorded or moved; nothing is written there any more.
@@ -315,6 +339,23 @@ export async function run(options: RunOptions): Promise<RunSummary> {
   // leaves the evidence collected so far. `partial` marks those snapshots;
   // the final write below drops it.
   const results: TestResult[] = [];
+  // The suite circuit breaker (Issue #150) replaces the old blanket
+  // hostUnknown block: an environment-damage result is assessed against the
+  // decision table, and only a non-`continue` verdict stops later tests.
+  // `continuationHalt` is the reason every later test is then blocked with;
+  // `pendingRecoveryStart` times the recovery a `continue` verdict commits
+  // — it ends when the next test's session launch settles.
+  const breaker = createSuiteCircuitBreaker(options.circuitBreaker);
+  let continuationHalt:
+    | { readonly reason: string; readonly decision: ContinuationDecision }
+    | undefined;
+  let pendingRecoveryStart: number | undefined;
+  const settlePendingRecovery = (): void => {
+    if (pendingRecoveryStart !== undefined) {
+      breaker.recordRecovery(Date.now() - pendingRecoveryStart);
+      pendingRecoveryStart = undefined;
+    }
+  };
   const persistReport = (): void => {
     writeFileSync(
       reportPath,
@@ -326,6 +367,7 @@ export async function run(options: RunOptions): Promise<RunSummary> {
           resultsDir,
           reportPath,
           partial: true,
+          circuitBreaker: breaker.snapshot(),
           ...(declared.length === 0 ? { noTestsSelected: true } : {}),
         } satisfies RunSummary,
         null,
@@ -341,13 +383,7 @@ export async function run(options: RunOptions): Promise<RunSummary> {
     options.onResult?.(failed);
   }
   persistReport();
-  // Set once a test leaves After Effects in a state nobody can vouch for: a
-  // teardown that failed, a launch that failed, an AE this run does not own.
-  // Every later test is then reported as blocked instead of being run against
-  // that host — a stuck AE would fail it for reasons that are not its own, or
-  // worse, let it pass against the wrong state.
-  let hostUnknown: string | undefined;
-  for (const declaration of declared) {
+  for (const [index, declaration] of declared.entries()) {
     // A catalog can declare a capability unsupported on this OS/arch. When
     // every capability the test claims is incompatible here, running it
     // would only manufacture a failure (or worse, a pass) against an
@@ -361,12 +397,16 @@ export async function run(options: RunOptions): Promise<RunSummary> {
           });
     const blockReason =
       environmentBlock ??
-      (hostUnknown !== undefined && !declaration.skip ? hostUnknown : undefined) ??
+      continuationHalt?.reason ??
       (options.signal?.aborted === true && !declaration.skip
         ? "the run was interrupted before this test started"
         : undefined);
     if (blockReason !== undefined) {
-      const blocked = blockedResult(declaration, blockReason);
+      const blocked = blockedResult(
+        declaration,
+        blockReason,
+        continuationHalt?.decision,
+      );
       results.push(blocked);
       persistReport();
       options.onResult?.(blocked);
@@ -388,18 +428,40 @@ export async function run(options: RunOptions): Promise<RunSummary> {
       ...(options.hostEnvironment === undefined
         ? {}
         : { hostEnvironment: options.hostEnvironment }),
+      onLaunchSettled: settlePendingRecovery,
+      runId,
     });
-    results.push(result);
-    persistReport();
-    options.onResult?.(result);
-    if (result.cleanup?.status === "failed") {
-      hostUnknown = `"${result.title}" did not clean up: ${result.cleanup.name}: ${result.cleanup.message}`;
-    } else if (result.failure?.phase === "launch" && result.status !== "interrupted") {
-      // An interrupted launch is not evidence the host is untrustworthy:
-      // the session that did arrive was torn down normally.
-      hostUnknown = `"${result.title}" could not start a session: ${result.failure.name}: ${result.failure.message}`;
+    const damage = environmentDamageInput(result);
+    let finalResult = result;
+    if (damage !== null) {
+      const remainingDeadlineMs = nextRunnableBudgetMs(declared, index, options);
+      const decision = breaker.assessEnvironmentDamage({
+        ...damage,
+        ...(remainingDeadlineMs === undefined ? {} : { remainingDeadlineMs }),
+      });
+      finalResult = { ...result, continuation: decision };
+      if (decision.verdict === "continue") {
+        // The verdict commits the suite to one recovery attempt; it is
+        // timed until the next test's launch settles (onLaunchSettled).
+        pendingRecoveryStart ??= Date.now();
+      } else {
+        settlePendingRecovery();
+        continuationHalt = {
+          reason: haltReason(result, decision),
+          decision,
+        };
+      }
+    } else if (result.status !== "skipped" && result.status !== "blocked") {
+      // A pass, an ordinary assertion failure or a timeout is not
+      // environment damage: the consecutive counter resets while the
+      // suite-lifetime budgets stay consumed.
+      breaker.noteCleanTestCompletion();
     }
+    results.push(finalResult);
+    persistReport();
+    options.onResult?.(finalResult);
   }
+  settlePendingRecovery();
 
   const baseSummary: RunSummary = {
     schema: "ae-test.report/v1",
@@ -407,6 +469,7 @@ export async function run(options: RunOptions): Promise<RunSummary> {
     durationMs: Date.now() - began,
     resultsDir,
     reportPath,
+    circuitBreaker: breaker.snapshot(),
     // Filters that matched nothing must not read as a green run.
     ...(declared.length === 0 ? { noTestsSelected: true } : {}),
   };
@@ -425,7 +488,11 @@ export async function run(options: RunOptions): Promise<RunSummary> {
 }
 
 /** A test kept out of the run, with the reason it was kept out. */
-function blockedResult(declaration: TestDeclaration, reason: string): TestResult {
+function blockedResult(
+  declaration: TestDeclaration,
+  reason: string,
+  continuation?: ContinuationDecision,
+): TestResult {
   return {
     id: declaration.id,
     title: declaration.title,
@@ -434,9 +501,98 @@ function blockedResult(declaration: TestDeclaration, reason: string): TestResult
     durationMs: 0,
     artifacts: [],
     blockedReason: reason,
+    ...(continuation === undefined ? {} : { continuation }),
     capabilities: declaration.capabilities,
     ...(declaration.conformance === undefined ? {} : { conformance: declaration.conformance }),
   };
+}
+
+/**
+ * The environment-damage signals a finished test can leave behind
+ * (Issue #150). Only two are recognised, matching what the runner can
+ * actually prove:
+ *
+ *   - teardown failed: the host's state is unaccounted for, so later tests
+ *     cannot be proven to get a clean environment — `isolatable: false`,
+ *     which the decision table maps to `abort`;
+ *   - launch failed: no session ever started, so the next test's fresh
+ *     launch IS the bounded recovery attempt — `continue`, unless the
+ *     failure carries an ownership refusal proving the host is not this
+ *     run's (`attributed: false` → `abort`).
+ *
+ * A body failure — assertion, timeout, host error — is not damage here:
+ * teardown already proved the host clean enough to close, and the next
+ * test gets a fresh session regardless. Widening detection is #151's
+ * fault-injection work, not this ticket's.
+ */
+function environmentDamageInput(result: TestResult): EnvironmentDamageInput | null {
+  if (result.cleanup?.status === "failed") {
+    return {
+      fault: "unknown",
+      facts: {
+        attributed: true,
+        isolatable: false,
+        authorized: true,
+        retryMeaningful: false,
+        fixtureRestorable: false,
+        needsHuman: false,
+        evidenceComplete: true,
+      },
+    };
+  }
+  if (result.failure?.phase === "launch" && result.status !== "interrupted") {
+    return {
+      fault: "unknown",
+      facts: {
+        attributed: result.failure.ownership === undefined,
+        isolatable: true,
+        authorized: true,
+        retryMeaningful: true,
+        fixtureRestorable: true,
+        needsHuman: false,
+        evidenceComplete: true,
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * The reason every later test is blocked with once the breaker halts the
+ * suite. The legacy prefixes ("did not clean up", "could not start a
+ * session") are kept so existing report consumers still match them; the
+ * breaker verdict and detail follow as the structured explanation.
+ */
+function haltReason(result: TestResult, decision: ContinuationDecision): string {
+  const base =
+    result.cleanup?.status === "failed"
+      ? `"${result.title}" did not clean up: ${result.cleanup.name}: ${result.cleanup.message}`
+      : `"${result.title}" could not start a session: ${result.failure?.name ?? "unknown"}: ${result.failure?.message ?? ""}`;
+  return `${base}; suite continuation ${decision.verdict} (${decision.reason}): ${decision.detail}`;
+}
+
+/**
+ * The tightest residual deadline the continuation must fit into, proxied
+ * by the next runnable test's effective body budget (its own timeoutMs,
+ * else the run's, else the default). Skipped declarations are passed over;
+ * a declaration the environment catalog will block anyway still counts —
+ * the estimate only has to be conservative, and overestimating remaining
+ * work is the unsafe direction this gate exists to avoid. Undefined when
+ * no runnable test remains.
+ */
+function nextRunnableBudgetMs(
+  declared: readonly TestDeclaration[],
+  afterIndex: number,
+  options: RunOptions,
+): number | undefined {
+  for (let i = afterIndex + 1; i < declared.length; i += 1) {
+    const candidate = declared[i];
+    if (candidate === undefined || candidate.skip) {
+      continue;
+    }
+    return candidate.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+  return undefined;
 }
 
 type OneTestOptions = {
@@ -457,6 +613,18 @@ type OneTestOptions = {
   installDir?: string;
   hostEnvironment?: Readonly<Record<string, string>>;
   updateSnapshots: boolean;
+  /**
+   * Internal hook (Issue #150): fired once when this test's session launch
+   * concludes — success or failure — so the suite breaker can time the
+   * recovery a previous `continue` verdict committed. Never called for
+   * skipped tests, which never launch.
+   */
+  onLaunchSettled?: (() => void) | undefined;
+  /**
+   * Consumer identity echoed onto the session evidence index
+   * (`ae.evidence.setConsumerRefs`, #157). Minted once per `run()`.
+   */
+  runId: string;
 };
 
 async function runOne(
@@ -508,6 +676,10 @@ async function runOne(
   // settlement (so teardown can close it) but the handle never reached the
   // local — the fixture is the only place it exists.
   let observedSession: AfterEffects | undefined;
+  // The test's evidence handle (#157): created with the context, used in
+  // the finally to finalize any recording the body left open before
+  // artifacts are collected.
+  let evidenceContext: EvidenceContext | undefined;
   let status: TestStatus = "passed";
   let failure: TestFailure | undefined;
   let artifacts: Artifact[] = [];
@@ -527,17 +699,52 @@ async function runOne(
     }
     session = await launchSession(fixture, options.signal);
     launched = true;
+    options.onLaunchSettled?.();
     // The baseline directory is environment-scoped, and the environment is
     // only fully known once the session is up: the transport kind up front,
     // the host's own version from the launch probe.
+    const environmentDir = join(
+      options.baselineRoot,
+      snapshotEnvironmentKey(options.transport, session),
+    );
     snapshots = new SnapshotStore({
-      dir: join(options.baselineRoot, snapshotEnvironmentKey(options.transport, session)),
+      dir: environmentDir,
       legacyDir: options.legacySnapshotsDir,
       testId,
       update: options.updateSnapshots,
       artifactDir: outputDir,
     });
+    // GUI captures get their own namespace under the same environment key
+    // (`<envKey>/gui/`): a panel screenshot and an AE render are different
+    // evidence channels and must never share a baseline file. Their diff
+    // evidence lands under `gui/` too, so a same-named render and capture
+    // cannot overwrite each other's diagnostics.
+    const guiSnapshots = new SnapshotStore({
+      dir: join(environmentDir, "gui"),
+      testId,
+      update: options.updateSnapshots,
+      artifactDir: join(outputDir, "gui"),
+    });
     const snapshotStore = snapshots;
+    evidenceContext = new EvidenceContext(session);
+    // Echo this test's consumer identity onto the evidence index. A host
+    // without the evidence surface simply has no index to annotate —
+    // absence is recorded by the index itself, never faked here.
+    try {
+      evidenceContext.setConsumerRefs({
+        testId: declaration.id,
+        runId: options.runId,
+        suite: "ae-test",
+      });
+    } catch {
+      // Unsupported host: no evidence index exists to carry the refs.
+    }
+    let captureSequence = 0;
+    const recordCapture = (provenance: PanelCaptureProvenance) =>
+      fixture.fixture.attach(
+        `panel-captures/capture-${String(++captureSequence).padStart(3, "0")}.json`,
+        `${JSON.stringify(provenance, null, 2)}\n`,
+      );
     const context: TestContext = {
       ae: guardSession(session, () => fixture.revoked),
       fixture: fixture.fixture,
@@ -549,6 +756,37 @@ async function runOne(
         // The expectation is a context handle too: one obtained before
         // revocation must not keep writing baselines afterwards.
         return guardContext(expectFrame(frame, snapshotStore), () => fixture.revoked);
+      },
+      expectPanel: (panel) => {
+        if (fixture.revoked) {
+          throw new TestContextRevokedError();
+        }
+        return guardContext(
+          new PanelExpectation(panel, {
+            snapshots: guiSnapshots,
+            recordCapture,
+          }),
+          () => fixture.revoked,
+        );
+      },
+      expectInput: (input) => {
+        if (fixture.revoked) {
+          throw new TestContextRevokedError();
+        }
+        return guardContext(new InputExpectation(input), () => fixture.revoked);
+      },
+      evidence: guardContext(evidenceContext, () => fixture.revoked),
+      expectWorkspace: (workspace) => {
+        if (fixture.revoked) {
+          throw new TestContextRevokedError();
+        }
+        return guardContext(new WorkspaceExpectation(workspace), () => fixture.revoked);
+      },
+      expectTimeline: (timeline) => {
+        if (fixture.revoked) {
+          throw new TestContextRevokedError();
+        }
+        return guardContext(new TimelineExpectation(timeline), () => fixture.revoked);
       },
       expect,
     };
@@ -577,6 +815,10 @@ async function runOne(
       );
     await withBudget(body, budgetMs, declaration.title, options.signal);
   } catch (error) {
+    // A failed launch is still a settled launch attempt: the recovery a
+    // previous `continue` verdict committed has now been measured, win or
+    // lose. Idempotent — a launch that already succeeded settled earlier.
+    options.onLaunchSettled?.();
     // The runner has stopped attributing work to this test: whatever the
     // body still holds is revoked before the drain wait, so nothing new
     // leaves through its handles while settlement is observed.
@@ -616,6 +858,18 @@ async function runOne(
     // Read before teardown clears the fixture's session: on an interrupted
     // launch this is the only handle to the AE that did start.
     observedSession = session ?? fixture.launchedSession();
+    // Finalize recordings the body left open BEFORE artifacts are read,
+    // so their segments land in the index the collection below projects.
+    // Best-effort and bounded per segment — a stop failure is evidence,
+    // never a reason to skip collection or teardown.
+    if (evidenceContext !== undefined) {
+      try {
+        await evidenceContext.stopActiveRecordings();
+      } catch {
+        // stopActiveRecordings reports per-segment errors itself; this
+        // catch only covers an unexpected throw outside that contract.
+      }
+    }
     // Collection is best-effort evidence: a failure here must never skip
     // teardown, so it is captured and teardown runs regardless.
     try {

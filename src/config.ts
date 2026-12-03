@@ -31,6 +31,19 @@ export const DEFAULT_SPEC_PATTERNS: readonly string[] = [
 
 export type AeTestHost = "real" | "fake";
 
+/**
+ * Suite circuit-breaker overrides (Issue #149). Each field replaces the
+ * corresponding DEFAULT_CIRCUIT_BREAKER_LIMITS value; absent fields keep
+ * their defaults. The decision model itself lives in circuit-breaker.ts —
+ * this is only the configuration boundary.
+ */
+export type AeTestCircuitBreakerConfig = {
+  readonly maxConsecutiveEnvironmentDamage?: number;
+  readonly maxTotalRecoveries?: number;
+  readonly totalRecoveryTimeBudgetMs?: number;
+  readonly minRemainingDeadlineMs?: number;
+};
+
 export type AeTestConfig = {
   /** Glob patterns selecting spec files, relative to the config file. */
   readonly specs?: readonly string[];
@@ -48,6 +61,7 @@ export type AeTestConfig = {
   readonly hostScript?: string;
   readonly installDir?: string;
   readonly hostEnvironment?: Readonly<Record<string, string>>;
+  readonly circuitBreaker?: AeTestCircuitBreakerConfig;
 };
 
 export type LoadedConfig = {
@@ -107,6 +121,7 @@ const KNOWN_KEYS = new Set([
   "hostScript",
   "installDir",
   "hostEnvironment",
+  "circuitBreaker",
 ]);
 
 function validateConfig(raw: unknown, path: string): AeTestConfig {
@@ -174,9 +189,48 @@ function validateConfig(raw: unknown, path: string): AeTestConfig {
     config.hostEnvironment = out;
   }
 
+  if (record.circuitBreaker !== undefined) {
+    config.circuitBreaker = validateCircuitBreaker(record.circuitBreaker, path);
+  }
+
   // `set` only assigns defined values, so the result satisfies AeTestConfig;
   // the wider property types above are what let the assignments typecheck.
   return config as AeTestConfig;
+}
+
+const CIRCUIT_BREAKER_KEYS = new Set([
+  "maxConsecutiveEnvironmentDamage",
+  "maxTotalRecoveries",
+  "totalRecoveryTimeBudgetMs",
+  "minRemainingDeadlineMs",
+]);
+
+function validateCircuitBreaker(
+  raw: unknown,
+  path: string,
+): AeTestCircuitBreakerConfig {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ConfigError(`config ${path}: "circuitBreaker" must be an object`);
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!CIRCUIT_BREAKER_KEYS.has(key)) {
+      throw new ConfigError(
+        `config ${path}: "circuitBreaker" has unknown key "${key}". ` +
+          `Known keys: ${[...CIRCUIT_BREAKER_KEYS].sort().join(", ")}`,
+      );
+    }
+    const value = record[key];
+    const minimum = key === "minRemainingDeadlineMs" ? 0 : Number.MIN_VALUE;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < minimum) {
+      throw new ConfigError(
+        `config ${path}: "circuitBreaker.${key}" must be a ${
+          key === "minRemainingDeadlineMs" ? "non-negative" : "positive"
+        } number`,
+      );
+    }
+  }
+  return record;
 }
 
 function stringValue(value: unknown, key: string, path: string): string | undefined {

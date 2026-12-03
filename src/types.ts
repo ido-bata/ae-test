@@ -7,7 +7,13 @@
 
 import type { AfterEffects, RenderedFrame, TraceEvent } from "@ido-bata/ae-a8n";
 
+import type { BudgetSnapshot, ContinuationDecision } from "./circuit-breaker.js";
 import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./expect.js";
+import type { PanelExpectation, PanelExpectationTarget } from "./panel-expect.js";
+import type { InputExpectation, InputExpectationTarget } from "./input-expect.js";
+import type { EvidenceContext } from "./evidence.js";
+import type { TimelineExpectation, TimelineExpectationTarget } from "./timeline-expect.js";
+import type { WorkspaceExpectation, WorkspaceExpectationTarget } from "./workspace-expect.js";
 
 /**
  * Transport kinds ae-a8n reports through the capability handshake. Only the
@@ -83,6 +89,40 @@ export type TestContext = {
    */
   expectFrame(frame: RenderedFrame): RenderedFrameExpectation;
   /**
+   * Panel assertions, bound to this test's GUI snapshot namespace
+   * (`<envKey>/gui/`, separate from render baselines). Pass the handle
+   * from `ae.panel(locator)`; capture provenance is recorded as
+   * attachments so a compared screenshot is always inspectable.
+   */
+  expectPanel(panel: PanelExpectationTarget): PanelExpectation;
+  /**
+   * Input assertions (#154): pass the handle from `ae.input(locator)`.
+   * Observe-class queries pass through; audit records get verdict and
+   * OS-IME-evidence assertions that keep DOM/CDP value assignment from
+   * passing as real input.
+   */
+  expectInput(input: InputExpectationTarget): InputExpectation;
+  /**
+   * Evidence-index integration (#157): the consumer side of the
+   * `ae-a8n.gui-evidence/v1` document — consumer-ref echo, recording
+   * lifecycle, same-run joins and the render-evidence channel guard.
+   */
+  readonly evidence: EvidenceContext;
+  /**
+   * Workspace assertions (#155): pass the handle from
+   * `ae.workspace()`. Observe-class reads pass through; switch/arrange/
+   * restore proofs are asserted on the recorded evidence — menu
+   * checkmark, panel frames, read-only XML — never on XML mutation.
+   */
+  expectWorkspace(workspace: WorkspaceExpectationTarget): WorkspaceExpectation;
+  /**
+   * Timeline/editing assertions (#156): pass the handle from
+   * `ae.timeline(locator)`. Ops are gated mutate-gui acts returning
+   * `TimelineOpRecord`s; verdict/tolerance/selection assertions judge
+   * the recorded oracle, never a DOM-side shortcut.
+   */
+  expectTimeline(timeline: TimelineExpectationTarget): TimelineExpectation;
+  /**
    * Assertions, provided per test like every other fixture. Taking it from the
    * context rather than importing it keeps a spec free of module-level state,
    * which is what lets two runs in one process stay independent.
@@ -113,6 +153,13 @@ export type TestResultExtras = {
   readonly cleanup?: CleanupOutcome;
   /** Why a "blocked" test was not run. */
   readonly blockedReason?: string;
+  /**
+   * The suite circuit breaker's continuation decision, recorded independently
+   * of the test's own result: on the result whose environment damage triggered
+   * the assessment, and on every test blocked by the halt that decision (or
+   * an earlier one) caused. Absent on ordinary results.
+   */
+  readonly continuation?: ContinuationDecision;
 };
 
 /** A project fixture this test resolved, and the bytes it had when it did. */
@@ -228,6 +275,13 @@ export type RunSummary = {
   readonly conformanceOk?: boolean;
   /** True when filters (or empty spec files) selected zero tests to run. */
   readonly noTestsSelected?: boolean;
+  /**
+   * Suite circuit-breaker budget state at the end of the run (Issue #149):
+   * consecutive damage, total recoveries, recovery time and the limits in
+   * force. Present on every run — a clean suite reports zeroes, which is
+   * itself the evidence that no recovery budget was consumed.
+   */
+  readonly circuitBreaker?: BudgetSnapshot;
 };
 
 export type { RenderedFrame, TraceEvent };

@@ -377,6 +377,9 @@ async function main(): Promise<number> {
     ...(config.hostEnvironment === undefined
       ? {}
       : { hostEnvironment: config.hostEnvironment }),
+    ...(config.circuitBreaker === undefined
+      ? {}
+      : { circuitBreaker: config.circuitBreaker }),
     ...(transport === undefined ? {} : { transport }),
     ...(options.conformance === true
       ? {

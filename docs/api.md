@@ -24,6 +24,11 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 | `skip(title, fn, options?)` | skip 登録 |
 | `expect(value)` | `toBe` / `toEqual` / `toMatchObject` / `rejects` 等の assertion |
 | `expectFrame(frame)` | spec context 経由では `SnapshotStore` 不要。単体 export は `expectFrame(frame, snapshots)` で `SnapshotStore` を取る（通常は context のものを使う） |
+| `expectPanel(panel)` | `ae.panel(locator)` の handle に対する assertion。`toHaveSize({width,height},{tolerancePx?})` は OS 観測 frame を明示 tolerance で比較、`toMatchSnapshot(name, options?)` は capture original を baseline 比較する。baseline は render と別の `<envKey>/gui/` namespace、capture provenance（vehicle・geometry・backingScale・occlusion・leakage）は `panel-captures/*.json` attachment に記録される。`measure`/`capture` の refusal・unsupported・unavailable は成功に変換されず理由付きで fail する |
+| `expectInput(input)` | `ae.input(locator)` の handle に対する assertion（#154）。observe-class query（`identify`/`imeMode`/`compositionObserve`/`clipboard`）は passthrough。`toHaveVerdict(record, verdict)` は audit record の `performed`/`refused`/`indeterminate`/`failed` を比較し refusal code/reason を報告、`toHaveOsImeEvidence(record)` は `tier1b.verdict === "observed"` を要求する — DOM/CDP 値代入や Tier-1a CEP composition では pass しない。verification level は `automated test`、実 OS IME 配送は real-host lane |
+| `evidence` | spec context の evidence handle（#157）。`ae.evidence` / `ae.record` の consumer 側: runner が `{testId, runId, suite:"ae-test"}` を `setConsumerRefs` で echo し、`document()` / `consumerRefs()` / `artifacts()` / `join(requestId)` で `ae-a8n.gui-evidence/v1` index を読める。`channelOf(id)` は artifact を `render`/`screen`/`trace`/`index`/`other` に分類し、`requireRenderEvidence(artifact)` は `kind !== "render"` を channel 名付きで拒否する（screen capture や録画を render 正しさの証拠にしない）。`startRecording(scope, options?)` / `stopRecording(id)` は upstream の bounded・gated segment を開始/終了し、body が閉じ忘れた segment は teardown 時に `stopActiveRecordings` が finalize する。index の artifact は report の `artifacts[]` に `evidence/<id>` 名で収集され、収集済み path とは重複しない。evidence surface を持たない host では `EvidenceError("unsupported")` |
+| `expectWorkspace(workspace)` | `ae.workspace()` の handle に対する assertion（#155）。observe/listWorkspaces/monitorReport/verifyRestore は observe-class passthrough、switchTo/arrange は gated mutate-gui。`toHaveSwitched`（menu checkmark 確認）、`toHaveArranged`（post-drag verified + frame delta）、`toHaveRestored`（verifyRestore verdict `"restored"` — `"unknown"`/`"mismatch"` は section detail 付きで fail）。workspace XML は read-only 証拠で mutation channel にしない。level: `automated test` |
+| `expectTimeline(timeline)` | `ae.timeline(locator)` の handle に対する assertion（#156）。op（`scrub`/`selectRow`/`navigateToKeyframe`/`rows`）は passthrough で `TimelineOpRecord`（verdict・refusal・aimedAt・oracle channel `gui-act+dom-readback`）を返す。`toHaveVerdict(record, verdict)`、`toBeWithinTolerance(record)`（performed + `comp.time` readback が tolerance 内）、`toHaveSelected(record)`（verify readback が selected=true）。`indeterminate`/unread は成功に変換されない。level: `automated test` |
 | `toMatchObject` | 部分構造一致 assertion |
 | `AssertionError`, `AsyncExpectation` | assertion の error 型・awaitable ラッパ |
 | `TestContext`, `TestInfo`, `Fixture`, `RenderedFrame` 等の型 | spec が受け取る context の型。`types.ts` 由来の `TestDeclaration` / `TestResult` / `TestStatus` / `TestFailure` / `TestFn` / `RunSummary` / `SessionFacts` / `Artifact` / `FixtureDigest` / `ConformanceExpectation` と、options 型 `TestOptions` / `FixtureOptions` / `SnapshotStoreOptions` / `RunOptions` / `ImageComparisonOptions`、結果型 `ImageDifference` も契約対象 |
@@ -32,7 +37,7 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 
 | 名前 | 役割 |
 | --- | --- |
-| `run(options)` | `RunOptions` で suite を実行し `RunSummary` を返す。`signal` で中断、`teardownTimeoutMs` / `drainTimeoutMs` で teardown・drain の上限を調整できる |
+| `run(options)` | `RunOptions` で suite を実行し `RunSummary` を返す。`signal` で中断、`teardownTimeoutMs` / `drainTimeoutMs` で teardown・drain の上限を調整できる。`circuitBreaker` で suite circuit breaker の上限・予算を部分上書きできる（`docs/circuit-breaker.md`） |
 | `loadTestFiles(files)` | spec を import して registry へ登録 |
 | `registeredTests`, `clearRegistry`, `setDeclaringFile` | registry 操作（通常は CLI 経由で不要） |
 | `countByStatus`, `hasFailures`, `exitCodeFor` | 結果集計・exit code 判定 |
@@ -41,11 +46,22 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 | `AE_TEST_VERSION` | パッケージ version 定数 |
 | `DEFAULT_TIMEOUT_MS`, `DEFAULT_RESULTS_DIR`, `DEFAULT_BASELINE_DIR` | 既定値の公開定数 |
 
+### Circuit breaker（#149）
+
+| 名前 | 役割 |
+| --- | --- |
+| `createSuiteCircuitBreaker(limits?)` | 環境破損に対する suite 継続判定（`continue` / `blocked` / `abort`）。runner への配線は #150 |
+| `circuitBreakerLimitsFromConfig(config)` | `AeTestConfig.circuitBreaker` を既定値へ merge |
+| `defaultFactsForFault(fault)` | fault 分類ごとの保守的な初期 facts（証拠ではない） |
+| `DEFAULT_CIRCUIT_BREAKER_LIMITS` | 上限・予算の既定値定数 |
+| 型 `EnvironmentFault` / `EnvironmentDamageFacts` / `EnvironmentDamageInput` / `ContinuationDecision` / `ContinuationVerdict` / `ContinuationReasonCode` / `BudgetSnapshot` / `SuiteCircuitBreaker` / `CircuitBreakerLimits` / `AeTestCircuitBreakerConfig` | 判定モデルの契約型。判定表と既定値の根拠は `docs/circuit-breaker.md` |
+
 ### 設定・discovery
 
 `CONFIG_FILE_NAME`（`ae-test.config.json`）、`DEFAULT_SPEC_PATTERNS`、
 `loadConfigFile` / `findConfigFile` / `discoverSpecs`、型 `AeTestConfig` /
-`AeTestHost` / `LoadedConfig` / `ConfigError`。
+`AeTestHost` / `LoadedConfig` / `ConfigError`。`AeTestConfig.circuitBreaker`
+は circuit breaker の上限・予算を部分上書きする（`docs/circuit-breaker.md`）。
 
 ### Conformance
 
@@ -63,8 +79,8 @@ breaking change として扱う。
 | 対象 | 形式 |
 | --- | --- |
 | `ae-test.config.json` | `AeTestConfig` の JSON。未知 key・型不一致は exit 2 |
-| baseline tree | `<baselineDir>/<environment>/<test id>--<name>.{sha256,png}`。environment key は transport kind +（fake 以外の transport では）OS/arch、さらに host が version を報告した時だけ AE version/build を含み、`[^a-zA-Z0-9._-]` は `-` に潰される。旧 `<resultsDir>/__snapshots__/` は read-only fallback |
-| `report.json` | `ae-test.report/v1`。`RunSummary` の JSON serialization。run 中は各 result ごとに `partial: true` 付きで逐次更新され、最終 write で `partial` が外れる。crash 時に残るのは最後の partial snapshot |
+| baseline tree | `<baselineDir>/<environment>/<test id>--<name>.{sha256,png}`。GUI capture（`expectPanel().toMatchSnapshot`）は同じ environment key の下の `gui/` サブディレクトリに分離され、render baseline と混同しない。environment key は transport kind +（fake 以外の transport では）OS/arch、さらに host が version を報告した時だけ AE version/build を含み、`[^a-zA-Z0-9._-]` は `-` に潰される。旧 `<resultsDir>/__snapshots__/` は read-only fallback |
+| `report.json` | `ae-test.report/v1`。`RunSummary` の JSON serialization。run 中は各 result ごとに `partial: true` 付きで逐次更新され、最終 write で `partial` が外れる。crash 時に残るのは最後の partial snapshot。`circuitBreaker` に suite circuit breaker の最終 budget snapshot、環境破損を起こした/停止させた result に `continuation`（判定 decision）を持つ（#149/#150、`docs/circuit-breaker.md`） |
 | `conformance.json` | `ae-test.conformance/v1`（`--conformance` 時のみ） |
 | `<test id>/diffs/*.diff.json` | `ae-test.image-diff/v1`。失敗した画像比較の診断 |
 | artifact `kind` | `"render" | "trace" | "attachment" | "diff"` |
@@ -109,7 +125,7 @@ capability が個別に実機検証された」ことを意味しない — test
 
 ## 依存ポリシー
 
-- `@ido-bata/ae-a8n` は exact version pin（例 `0.2.0`）。
+- `@ido-bata/ae-a8n` は exact version pin（例 `0.7.0`）。
   `TestContext.ae` の型は ae-a8n の型をそのまま露出するため、ae-a8n の
   breaking change は ae-test の breaking change として扱い、pin 更新と
   同一 release で取り込む。range 指定・`latest` は使わない。

@@ -3,7 +3,7 @@
 From npm, as one exact published version:
 
 ```json
-"@ido-bata/ae-a8n": "0.5.0"
+"@ido-bata/ae-a8n": "0.7.0"
 ```
 
 - **Exact, not a range.** It is an early-development `0.x` release, and a
@@ -20,6 +20,10 @@ From npm, as one exact published version:
 `test/dependency.test.ts` fails on a range, a `file:` link, a git URL, a
 lockfile entry that does not match the version, or a leftover sibling
 checkout entry.
+
+## Capability integration
+
+The exact npm pin is not a guarantee that every exported GUI operation is enabled or verified. [Consumer integration tasks](specs/consumer-integration/tasks.md) define per-capability contract and real-host gates; do not make unrelated GUI acceptance a prerequisite for runner recovery.
 
 ## Bumping
 
@@ -44,7 +48,22 @@ ended.
 
 ## History
 
-- `0.5.0` (this pin) is the `release-0-5-0` train: `AfterEffects.attach`
+- `0.7.0` (this pin) is the `release-0-7-0` train: Resilient Execution
+  (Program #337) — per-operation contracts with declared effect scope
+  and an execution store, supervision independent axes, UNKNOWN
+  non-resend enforcement, a bounded modal-recovery ladder, and a gated
+  experimental GUI surface (panels, workspace, timeline, menus, input,
+  recording) whose capabilities report their own verification level.
+  ae-test does not consume the new surfaces yet; the owned-session lane
+  remains the primary path.
+- `0.6.0` was the `release-0-6-0` train: the GUI Supervision
+  feature release (ae-a8n Epic #278) — durable supervision state
+  (`ae.supervisionState()`, `ae-a8n supervise`), a detached
+  observation-only supervisor, macOS/Windows GUI probes, measured safe
+  recovery, and verified session rebuild (`AfterEffects.rebuild()`).
+  ae-test does not consume the supervision surface; the owned-session
+  lane remains the primary path.
+- `0.5.0` was the `release-0-5-0` train: `AfterEffects.attach`
   (attach-only API, ae-a8n #269), host script hardening (#265) and the
   attach-path review fixes (#272/#274). ae-test keeps its owned-session
   lane as the primary path; the attach hardening matters where a run
