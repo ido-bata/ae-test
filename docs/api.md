@@ -32,7 +32,7 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 
 | 名前 | 役割 |
 | --- | --- |
-| `run(options)` | `RunOptions` で suite を実行し `RunSummary` を返す。`signal` で中断、`teardownTimeoutMs` / `drainTimeoutMs` で teardown・drain の上限を調整できる |
+| `run(options)` | `RunOptions` で suite を実行し `RunSummary` を返す。`signal` で中断、`teardownTimeoutMs` / `drainTimeoutMs` で teardown・drain の上限を調整できる。`circuitBreaker` で suite circuit breaker の上限・予算を部分上書きできる（`docs/circuit-breaker.md`） |
 | `loadTestFiles(files)` | spec を import して registry へ登録 |
 | `registeredTests`, `clearRegistry`, `setDeclaringFile` | registry 操作（通常は CLI 経由で不要） |
 | `countByStatus`, `hasFailures`, `exitCodeFor` | 結果集計・exit code 判定 |
@@ -75,7 +75,7 @@ breaking change として扱う。
 | --- | --- |
 | `ae-test.config.json` | `AeTestConfig` の JSON。未知 key・型不一致は exit 2 |
 | baseline tree | `<baselineDir>/<environment>/<test id>--<name>.{sha256,png}`。environment key は transport kind +（fake 以外の transport では）OS/arch、さらに host が version を報告した時だけ AE version/build を含み、`[^a-zA-Z0-9._-]` は `-` に潰される。旧 `<resultsDir>/__snapshots__/` は read-only fallback |
-| `report.json` | `ae-test.report/v1`。`RunSummary` の JSON serialization。run 中は各 result ごとに `partial: true` 付きで逐次更新され、最終 write で `partial` が外れる。crash 時に残るのは最後の partial snapshot |
+| `report.json` | `ae-test.report/v1`。`RunSummary` の JSON serialization。run 中は各 result ごとに `partial: true` 付きで逐次更新され、最終 write で `partial` が外れる。crash 時に残るのは最後の partial snapshot。`circuitBreaker` に suite circuit breaker の最終 budget snapshot、環境破損を起こした/停止させた result に `continuation`（判定 decision）を持つ（#149/#150、`docs/circuit-breaker.md`） |
 | `conformance.json` | `ae-test.conformance/v1`（`--conformance` 時のみ） |
 | `<test id>/diffs/*.diff.json` | `ae-test.image-diff/v1`。失敗した画像比較の診断 |
 | artifact `kind` | `"render" | "trace" | "attachment" | "diff"` |

@@ -16,6 +16,12 @@ import type { AfterEffects, HostTransport } from "@ido-bata/ae-a8n";
 
 import { expect, expectFrame } from "./expect.js";
 import {
+  createSuiteCircuitBreaker,
+  type ContinuationDecision,
+  type EnvironmentDamageInput,
+} from "./circuit-breaker.js";
+import type { CircuitBreakerLimits } from "./circuit-breaker.js";
+import {
   environmentBlockReason,
   loadCapabilityCatalog,
   writeConformanceReport,
@@ -108,6 +114,12 @@ export type RunOptions = {
   readonly drainTimeoutMs?: number;
   /** Write ae-devtools-schema conformance evidence for this run. */
   readonly conformance?: ConformanceRunOptions;
+  /**
+   * Suite circuit-breaker limits (Issue #149/#150). Partial overrides of
+   * DEFAULT_CIRCUIT_BREAKER_LIMITS; the CLI fills this from
+   * `ae-test.config.json`'s `circuitBreaker` key.
+   */
+  readonly circuitBreaker?: Partial<CircuitBreakerLimits>;
 };
 
 /**
@@ -315,6 +327,23 @@ export async function run(options: RunOptions): Promise<RunSummary> {
   // leaves the evidence collected so far. `partial` marks those snapshots;
   // the final write below drops it.
   const results: TestResult[] = [];
+  // The suite circuit breaker (Issue #150) replaces the old blanket
+  // hostUnknown block: an environment-damage result is assessed against the
+  // decision table, and only a non-`continue` verdict stops later tests.
+  // `continuationHalt` is the reason every later test is then blocked with;
+  // `pendingRecoveryStart` times the recovery a `continue` verdict commits
+  // — it ends when the next test's session launch settles.
+  const breaker = createSuiteCircuitBreaker(options.circuitBreaker);
+  let continuationHalt:
+    | { readonly reason: string; readonly decision: ContinuationDecision }
+    | undefined;
+  let pendingRecoveryStart: number | undefined;
+  const settlePendingRecovery = (): void => {
+    if (pendingRecoveryStart !== undefined) {
+      breaker.recordRecovery(Date.now() - pendingRecoveryStart);
+      pendingRecoveryStart = undefined;
+    }
+  };
   const persistReport = (): void => {
     writeFileSync(
       reportPath,
@@ -326,6 +355,7 @@ export async function run(options: RunOptions): Promise<RunSummary> {
           resultsDir,
           reportPath,
           partial: true,
+          circuitBreaker: breaker.snapshot(),
           ...(declared.length === 0 ? { noTestsSelected: true } : {}),
         } satisfies RunSummary,
         null,
@@ -341,13 +371,7 @@ export async function run(options: RunOptions): Promise<RunSummary> {
     options.onResult?.(failed);
   }
   persistReport();
-  // Set once a test leaves After Effects in a state nobody can vouch for: a
-  // teardown that failed, a launch that failed, an AE this run does not own.
-  // Every later test is then reported as blocked instead of being run against
-  // that host — a stuck AE would fail it for reasons that are not its own, or
-  // worse, let it pass against the wrong state.
-  let hostUnknown: string | undefined;
-  for (const declaration of declared) {
+  for (const [index, declaration] of declared.entries()) {
     // A catalog can declare a capability unsupported on this OS/arch. When
     // every capability the test claims is incompatible here, running it
     // would only manufacture a failure (or worse, a pass) against an
@@ -361,12 +385,16 @@ export async function run(options: RunOptions): Promise<RunSummary> {
           });
     const blockReason =
       environmentBlock ??
-      (hostUnknown !== undefined && !declaration.skip ? hostUnknown : undefined) ??
+      continuationHalt?.reason ??
       (options.signal?.aborted === true && !declaration.skip
         ? "the run was interrupted before this test started"
         : undefined);
     if (blockReason !== undefined) {
-      const blocked = blockedResult(declaration, blockReason);
+      const blocked = blockedResult(
+        declaration,
+        blockReason,
+        continuationHalt?.decision,
+      );
       results.push(blocked);
       persistReport();
       options.onResult?.(blocked);
@@ -388,18 +416,39 @@ export async function run(options: RunOptions): Promise<RunSummary> {
       ...(options.hostEnvironment === undefined
         ? {}
         : { hostEnvironment: options.hostEnvironment }),
+      onLaunchSettled: settlePendingRecovery,
     });
-    results.push(result);
-    persistReport();
-    options.onResult?.(result);
-    if (result.cleanup?.status === "failed") {
-      hostUnknown = `"${result.title}" did not clean up: ${result.cleanup.name}: ${result.cleanup.message}`;
-    } else if (result.failure?.phase === "launch" && result.status !== "interrupted") {
-      // An interrupted launch is not evidence the host is untrustworthy:
-      // the session that did arrive was torn down normally.
-      hostUnknown = `"${result.title}" could not start a session: ${result.failure.name}: ${result.failure.message}`;
+    const damage = environmentDamageInput(result);
+    let finalResult = result;
+    if (damage !== null) {
+      const remainingDeadlineMs = nextRunnableBudgetMs(declared, index, options);
+      const decision = breaker.assessEnvironmentDamage({
+        ...damage,
+        ...(remainingDeadlineMs === undefined ? {} : { remainingDeadlineMs }),
+      });
+      finalResult = { ...result, continuation: decision };
+      if (decision.verdict === "continue") {
+        // The verdict commits the suite to one recovery attempt; it is
+        // timed until the next test's launch settles (onLaunchSettled).
+        pendingRecoveryStart ??= Date.now();
+      } else {
+        settlePendingRecovery();
+        continuationHalt = {
+          reason: haltReason(result, decision),
+          decision,
+        };
+      }
+    } else if (result.status !== "skipped" && result.status !== "blocked") {
+      // A pass, an ordinary assertion failure or a timeout is not
+      // environment damage: the consecutive counter resets while the
+      // suite-lifetime budgets stay consumed.
+      breaker.noteCleanTestCompletion();
     }
+    results.push(finalResult);
+    persistReport();
+    options.onResult?.(finalResult);
   }
+  settlePendingRecovery();
 
   const baseSummary: RunSummary = {
     schema: "ae-test.report/v1",
@@ -407,6 +456,7 @@ export async function run(options: RunOptions): Promise<RunSummary> {
     durationMs: Date.now() - began,
     resultsDir,
     reportPath,
+    circuitBreaker: breaker.snapshot(),
     // Filters that matched nothing must not read as a green run.
     ...(declared.length === 0 ? { noTestsSelected: true } : {}),
   };
@@ -425,7 +475,11 @@ export async function run(options: RunOptions): Promise<RunSummary> {
 }
 
 /** A test kept out of the run, with the reason it was kept out. */
-function blockedResult(declaration: TestDeclaration, reason: string): TestResult {
+function blockedResult(
+  declaration: TestDeclaration,
+  reason: string,
+  continuation?: ContinuationDecision,
+): TestResult {
   return {
     id: declaration.id,
     title: declaration.title,
@@ -434,9 +488,98 @@ function blockedResult(declaration: TestDeclaration, reason: string): TestResult
     durationMs: 0,
     artifacts: [],
     blockedReason: reason,
+    ...(continuation === undefined ? {} : { continuation }),
     capabilities: declaration.capabilities,
     ...(declaration.conformance === undefined ? {} : { conformance: declaration.conformance }),
   };
+}
+
+/**
+ * The environment-damage signals a finished test can leave behind
+ * (Issue #150). Only two are recognised, matching what the runner can
+ * actually prove:
+ *
+ *   - teardown failed: the host's state is unaccounted for, so later tests
+ *     cannot be proven to get a clean environment — `isolatable: false`,
+ *     which the decision table maps to `abort`;
+ *   - launch failed: no session ever started, so the next test's fresh
+ *     launch IS the bounded recovery attempt — `continue`, unless the
+ *     failure carries an ownership refusal proving the host is not this
+ *     run's (`attributed: false` → `abort`).
+ *
+ * A body failure — assertion, timeout, host error — is not damage here:
+ * teardown already proved the host clean enough to close, and the next
+ * test gets a fresh session regardless. Widening detection is #151's
+ * fault-injection work, not this ticket's.
+ */
+function environmentDamageInput(result: TestResult): EnvironmentDamageInput | null {
+  if (result.cleanup?.status === "failed") {
+    return {
+      fault: "unknown",
+      facts: {
+        attributed: true,
+        isolatable: false,
+        authorized: true,
+        retryMeaningful: false,
+        fixtureRestorable: false,
+        needsHuman: false,
+        evidenceComplete: true,
+      },
+    };
+  }
+  if (result.failure?.phase === "launch" && result.status !== "interrupted") {
+    return {
+      fault: "unknown",
+      facts: {
+        attributed: result.failure.ownership === undefined,
+        isolatable: true,
+        authorized: true,
+        retryMeaningful: true,
+        fixtureRestorable: true,
+        needsHuman: false,
+        evidenceComplete: true,
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * The reason every later test is blocked with once the breaker halts the
+ * suite. The legacy prefixes ("did not clean up", "could not start a
+ * session") are kept so existing report consumers still match them; the
+ * breaker verdict and detail follow as the structured explanation.
+ */
+function haltReason(result: TestResult, decision: ContinuationDecision): string {
+  const base =
+    result.cleanup?.status === "failed"
+      ? `"${result.title}" did not clean up: ${result.cleanup.name}: ${result.cleanup.message}`
+      : `"${result.title}" could not start a session: ${result.failure?.name ?? "unknown"}: ${result.failure?.message ?? ""}`;
+  return `${base}; suite continuation ${decision.verdict} (${decision.reason}): ${decision.detail}`;
+}
+
+/**
+ * The tightest residual deadline the continuation must fit into, proxied
+ * by the next runnable test's effective body budget (its own timeoutMs,
+ * else the run's, else the default). Skipped declarations are passed over;
+ * a declaration the environment catalog will block anyway still counts —
+ * the estimate only has to be conservative, and overestimating remaining
+ * work is the unsafe direction this gate exists to avoid. Undefined when
+ * no runnable test remains.
+ */
+function nextRunnableBudgetMs(
+  declared: readonly TestDeclaration[],
+  afterIndex: number,
+  options: RunOptions,
+): number | undefined {
+  for (let i = afterIndex + 1; i < declared.length; i += 1) {
+    const candidate = declared[i];
+    if (candidate === undefined || candidate.skip) {
+      continue;
+    }
+    return candidate.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+  return undefined;
 }
 
 type OneTestOptions = {
@@ -457,6 +600,13 @@ type OneTestOptions = {
   installDir?: string;
   hostEnvironment?: Readonly<Record<string, string>>;
   updateSnapshots: boolean;
+  /**
+   * Internal hook (Issue #150): fired once when this test's session launch
+   * concludes — success or failure — so the suite breaker can time the
+   * recovery a previous `continue` verdict committed. Never called for
+   * skipped tests, which never launch.
+   */
+  onLaunchSettled?: (() => void) | undefined;
 };
 
 async function runOne(
@@ -527,6 +677,7 @@ async function runOne(
     }
     session = await launchSession(fixture, options.signal);
     launched = true;
+    options.onLaunchSettled?.();
     // The baseline directory is environment-scoped, and the environment is
     // only fully known once the session is up: the transport kind up front,
     // the host's own version from the launch probe.
@@ -577,6 +728,10 @@ async function runOne(
       );
     await withBudget(body, budgetMs, declaration.title, options.signal);
   } catch (error) {
+    // A failed launch is still a settled launch attempt: the recovery a
+    // previous `continue` verdict committed has now been measured, win or
+    // lose. Idempotent — a launch that already succeeded settled earlier.
+    options.onLaunchSettled?.();
     // The runner has stopped attributing work to this test: whatever the
     // body still holds is revoked before the drain wait, so nothing new
     // leaves through its handles while settlement is observed.

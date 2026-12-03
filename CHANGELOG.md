@@ -2,14 +2,35 @@
 
 ## 1.3.0
 
-`@ido-bata/ae-a8n` pin moves `0.5.0` → `0.7.0` exactly (#142, #148). No
-`ae-test` API or runner behavior changes; the bump picks up ae-a8n
+`@ido-bata/ae-a8n` pin moves `0.5.0` → `0.7.0` exactly (#142, #148), and
+the suite gains a circuit breaker for environment damage (#149, #150;
+Parent #143). ae-test picks up ae-a8n
 0.6.0's GUI Supervision feature release (`release-0-6-0` train, ae-a8n
 Epic #278) and 0.7.0's Resilient Execution release (`release-0-7-0`
 train, Program #337: per-operation contracts, supervision independent
 axes, UNKNOWN non-resend, bounded modal recovery, and an experimental
 gated GUI surface). ae-test does not consume the new surfaces yet; the
 owned-session lane remains the primary path.
+
+### Suite circuit breaker (#149, #150)
+
+- `src/circuit-breaker.ts`: pure continue/blocked/abort decision model
+  for environment damage, with suite-lifetime budgets (consecutive
+  damage, total recoveries, total recovery time, residual deadline).
+  Design and defaults: `docs/circuit-breaker.md`.
+- Runner wiring: a test whose teardown fails still halts the suite
+  (`abort`/`unisolatable-damage`); a failed launch now earns bounded
+  retries — each later test's fresh session is the recovery attempt —
+  until the consecutive/total/time/deadline budgets say stop, after
+  which remaining tests report `blocked` with the structured reason.
+  Foreign or unproven hosts (`failure.ownership`) abort immediately.
+  Body failures (assertions, timeouts) never count as environment
+  damage.
+- Reporting: damaging results and halt-blocked results carry a
+  `continuation` decision; `report.json` gains a top-level
+  `circuitBreaker` budget snapshot. `ae-test.config.json` accepts a
+  `circuitBreaker` section; `RunOptions.circuitBreaker` overrides
+  programmatically.
 
 ### Verification
 

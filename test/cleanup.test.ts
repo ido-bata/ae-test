@@ -140,14 +140,64 @@ describe("a teardown that fails", () => {
 });
 
 describe("a session that cannot start", () => {
-  it("blocks the rest instead of launching into an unknown host", async () => {
+  it("retries within the circuit-breaker budget, then blocks the rest", async () => {
     const transport = new FakeAfterEffectsTransport();
     transport.invoke = () => Promise.reject(new Error("osascript exited with code 1: -609"));
-    const summary = await run({ files: [spec()], resultsDir, projectsDir: projectDir, transport, timeoutMs: 2_000 });
+    const summary = await run({
+      files: [spec()],
+      resultsDir,
+      projectsDir: projectDir,
+      transport,
+      circuitBreaker: { maxConsecutiveEnvironmentDamage: 2 },
+    });
 
-    expect(summary.results[0]).toMatchObject({ status: "failed", failure: { phase: "launch" } });
-    expect(summary.results.slice(1).map((result) => result.status)).toEqual(["blocked", "blocked"]);
+    // A failed launch leaves no session behind, so the next test's fresh
+    // launch is the bounded recovery attempt: the first damage continues,
+    // the second reaches the consecutive limit and the third test is
+    // blocked with the structured reason — not run, not failed.
+    expect(summary.results[0]).toMatchObject({
+      status: "failed",
+      failure: { phase: "launch" },
+      continuation: { verdict: "continue", reason: "within-limits" },
+    });
+    expect(summary.results[1]).toMatchObject({
+      status: "failed",
+      failure: { phase: "launch" },
+      continuation: { verdict: "abort", reason: "consecutive-damage-limit" },
+    });
+    expect(summary.results[2]).toMatchObject({ status: "blocked" });
+    expect(summary.results[2]?.blockedReason).toMatch(/could not start a session.*consecutive-damage-limit/);
+    expect(summary.results[2]?.continuation?.reason).toBe("consecutive-damage-limit");
     expect(bodies()).toEqual([]);
+    expect(summary.circuitBreaker?.consecutiveEnvironmentDamage).toBe(2);
+    expect(summary.circuitBreaker?.totalRecoveries).toBe(1);
+  });
+
+  it("lets a later test run when its fresh session launches cleanly", async () => {
+    // Issue #150 AC: test A's anomaly is preserved while test B runs
+    // normally — the fresh fixture/transport is itself the recovery.
+    const transport = new FakeAfterEffectsTransport();
+    let launches = 0;
+    const base = transport.launch.bind(transport);
+    transport.launch = () => {
+      launches += 1;
+      return launches === 1 ? Promise.reject(new Error("spawn failed")) : base();
+    };
+    const summary = await run({ files: [spec()], resultsDir, projectsDir: projectDir, transport });
+
+    expect(summary.results.map((result) => result.status)).toEqual([
+      "failed",
+      "passed",
+      "passed",
+    ]);
+    expect(summary.results[0]?.failure?.phase).toBe("launch");
+    expect(summary.results[0]?.continuation?.verdict).toBe("continue");
+    // The recovery was one committed attempt, timed until the next launch.
+    expect(summary.circuitBreaker?.totalRecoveries).toBe(1);
+    expect(summary.circuitBreaker?.totalRecoveryMs).toBeGreaterThanOrEqual(0);
+    // The clean tests after the recovery reset the consecutive counter.
+    expect(summary.circuitBreaker?.consecutiveEnvironmentDamage).toBe(0);
+    expect(bodies()).toEqual(["second", "third"]);
   });
 });
 

@@ -2,8 +2,8 @@
 
 Issue #149（Parent: #143、上流 program: ae-a8n#337 US-A5）の設計正本。
 実装は `src/circuit-breaker.ts`、設定境界は `ae-test.config.json` の
-`circuitBreaker` キー。runner / fixture / context-guard / report への配線は
-#150、fault injection による検証は #151 の範囲であり、本 ticket では行わない。
+`circuitBreaker` キー。#150 で runner lifecycle（`src/runner.ts`）へ配線済み。
+fault injection による検証は #151 の範囲。
 
 ## 目的
 
@@ -90,6 +90,51 @@ injection suite で各 fault の実測コストを取り、必要なら改訂す
 - `minRemainingDeadlineMs` のみ 0 を許す（期限チェック自体を実質無効化
   する明示的な選択として）。
 
+## runner への配線（#150）
+
+`run()` は test ごとに 1 session を fresh に立ち上げる構造のため、「復旧」
+の実体は**次テストの新規 launch そのもの**である。判定モデルは結果を見て
+継続可否を決め、実際の健全性は次テストの launch が検証する（所有権・
+transport の確認は ae-a8n 側の契約であり、ae-test は再実装しない）。
+
+### 環境破損として認識する信号
+
+runner が証明できるものだけを damage として扱う:
+
+| 信号 | facts | verdict |
+| --- | --- | --- |
+| `cleanup.status === "failed"`（teardown 失敗） | `isolatable:false` 等 | `abort` / `unisolatable-damage` — host の状態が説明不能で、後続テストが清浄な環境を得ることを証明できない |
+| `failure.phase === "launch"` かつ `ownership` なし | 全て true | `continue` — session 未開始なので次の fresh launch が bounded な復旧試行になる |
+| 同上かつ `failure.ownership` あり（attached/unknown） | `attributed:false` | `abort` / `unattributed-damage` — 他人の AE に対する継続はあり得ない |
+
+body の失敗（Assertion・timeout・host error）は damage に数えない:
+teardown が host を閉じられた時点で清浄性は証明済みであり、次テストは
+どのみち fresh session を得る。検出面の拡大は #151 の fault injection の
+範囲。
+
+### 継続・遮断・記録
+
+- `continue` → 後続テストは通常どおり実行。`totalRecoveries` を 1 計上し、
+  次テストの launch が settle するまでの実測時間を `totalRecoveryMs` に
+  加算する（`onLaunchSettled` hook。launch 失敗も settle として計時）。
+- `abort` / `blocked` → `continuationHalt` を設定し、以降の全テストを
+  `blocked` で報告（理由は旧来の "did not clean up" / "could not start a
+  session" 接頭辞を保持し、breaker の verdict/reason/detail を付記）。
+  新しい status は作らない。
+- damage を起こした result と、halt で blocked になった result の双方に
+  `continuation`（判定全体: verdict/reason/detail/fault/budget snapshot）
+  を記録し、`RunSummary.circuitBreaker` に最終 budget を残す。
+- pass・Assertion 失敗・timeout・skipped 以外の通常結果は
+  `noteCleanTestCompletion` で連続カウンタのみ reset する。
+
+### 残余期限の proxy
+
+`remainingDeadlineMs` には**次に実行可能なテストの実効 body 予算**
+（`timeoutMs` → run 既定 → `DEFAULT_TIMEOUT_MS`）を渡す。skipped は読み飛ばし、
+conformance catalog で blocked になる宣言も予算計算には含める（残り作業を
+過小評価する方向が unsafe なため）。より精密な per-scope deadline の
+配線は今後の課題。
+
 ## 上流契約との対応
 
 入力の語彙 `EnvironmentFault` は ae-a8n #342 の anomaly 分類
@@ -111,7 +156,6 @@ report（`ae-a8n.supervision/v1`、#341）・error 診断・trace 証拠から�
 
 ## 非目的
 
-- runner / fixture / context-guard / report への配線（#150）
 - fault injection による検証（#151）
 - パネル・IME・workspace・録画など GUI 縦切り（#152〜#157、上流 ae-a8n
   #343〜#346 の公開待ち）
