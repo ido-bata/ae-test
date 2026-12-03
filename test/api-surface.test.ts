@@ -29,6 +29,7 @@ const PUBLIC_EXPORTS = [
   "DEFAULT_TIMEOUT_MS",
   "FAKE_TRANSPORT_KIND",
   "HostNotOwnedError",
+  "PanelExpectation",
   "REAL_TRANSPORT_KIND",
   "SnapshotStore",
   "TestContextRevokedError",

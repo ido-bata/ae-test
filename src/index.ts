@@ -33,6 +33,12 @@ export {
 } from "./expect.js";
 export { SnapshotStore } from "./snapshot.js";
 export type { SnapshotStoreOptions } from "./snapshot.js";
+export { PanelExpectation } from "./panel-expect.js";
+export type {
+  PanelCaptureProvenance,
+  PanelExpectationOptions,
+  PanelExpectationTarget,
+} from "./panel-expect.js";
 export type { ImageComparisonOptions, ImageDifference } from "./image.js";
 
 export {

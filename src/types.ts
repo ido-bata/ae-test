@@ -9,6 +9,7 @@ import type { AfterEffects, RenderedFrame, TraceEvent } from "@ido-bata/ae-a8n";
 
 import type { BudgetSnapshot, ContinuationDecision } from "./circuit-breaker.js";
 import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./expect.js";
+import type { PanelExpectation, PanelExpectationTarget } from "./panel-expect.js";
 
 /**
  * Transport kinds ae-a8n reports through the capability handshake. Only the
@@ -83,6 +84,13 @@ export type TestContext = {
    * rather than imported so a test file has no ambient state to configure.
    */
   expectFrame(frame: RenderedFrame): RenderedFrameExpectation;
+  /**
+   * Panel assertions, bound to this test's GUI snapshot namespace
+   * (`<envKey>/gui/`, separate from render baselines). Pass the handle
+   * from `ae.panel(locator)`; capture provenance is recorded as
+   * attachments so a compared screenshot is always inspectable.
+   */
+  expectPanel(panel: PanelExpectationTarget): PanelExpectation;
   /**
    * Assertions, provided per test like every other fixture. Taking it from the
    * context rather than importing it keeps a spec free of module-level state,

@@ -16,6 +16,10 @@ import type { AfterEffects, HostTransport } from "@ido-bata/ae-a8n";
 
 import { expect, expectFrame } from "./expect.js";
 import {
+  PanelExpectation,
+  type PanelCaptureProvenance,
+} from "./panel-expect.js";
+import {
   createSuiteCircuitBreaker,
   type ContinuationDecision,
   type EnvironmentDamageInput,
@@ -681,14 +685,35 @@ async function runOne(
     // The baseline directory is environment-scoped, and the environment is
     // only fully known once the session is up: the transport kind up front,
     // the host's own version from the launch probe.
+    const environmentDir = join(
+      options.baselineRoot,
+      snapshotEnvironmentKey(options.transport, session),
+    );
     snapshots = new SnapshotStore({
-      dir: join(options.baselineRoot, snapshotEnvironmentKey(options.transport, session)),
+      dir: environmentDir,
       legacyDir: options.legacySnapshotsDir,
       testId,
       update: options.updateSnapshots,
       artifactDir: outputDir,
     });
+    // GUI captures get their own namespace under the same environment key
+    // (`<envKey>/gui/`): a panel screenshot and an AE render are different
+    // evidence channels and must never share a baseline file. Their diff
+    // evidence lands under `gui/` too, so a same-named render and capture
+    // cannot overwrite each other's diagnostics.
+    const guiSnapshots = new SnapshotStore({
+      dir: join(environmentDir, "gui"),
+      testId,
+      update: options.updateSnapshots,
+      artifactDir: join(outputDir, "gui"),
+    });
     const snapshotStore = snapshots;
+    let captureSequence = 0;
+    const recordCapture = (provenance: PanelCaptureProvenance) =>
+      fixture.fixture.attach(
+        `panel-captures/capture-${String(++captureSequence).padStart(3, "0")}.json`,
+        `${JSON.stringify(provenance, null, 2)}\n`,
+      );
     const context: TestContext = {
       ae: guardSession(session, () => fixture.revoked),
       fixture: fixture.fixture,
@@ -700,6 +725,18 @@ async function runOne(
         // The expectation is a context handle too: one obtained before
         // revocation must not keep writing baselines afterwards.
         return guardContext(expectFrame(frame, snapshotStore), () => fixture.revoked);
+      },
+      expectPanel: (panel) => {
+        if (fixture.revoked) {
+          throw new TestContextRevokedError();
+        }
+        return guardContext(
+          new PanelExpectation(panel, {
+            snapshots: guiSnapshots,
+            recordCapture,
+          }),
+          () => fixture.revoked,
+        );
       },
       expect,
     };
