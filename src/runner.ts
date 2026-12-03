@@ -8,6 +8,7 @@
  * the worker boundary in `ae-farm`, not this loop.
  */
 
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -33,6 +34,7 @@ import {
   type ConformanceRunOptions,
 } from "./conformance.js";
 import { guardContext, guardSession } from "./context-guard.js";
+import { EvidenceContext } from "./evidence.js";
 import {
   HostNotOwnedError,
   TestContextRevokedError,
@@ -297,6 +299,9 @@ export async function run(options: RunOptions): Promise<RunSummary> {
 
   const resultsDir = resolve(options.resultsDir ?? DEFAULT_RESULTS_DIR);
   const reportPath = join(resultsDir, "report.json");
+  // One id per run, echoed onto every test's evidence index so captures,
+  // recordings, trace rows and render outputs join on a shared identity.
+  const runId = randomUUID();
   // Pre-0.2 baselines lived inside the results directory. They are still read
   // as a fallback so an existing suite keeps working until its baselines are
   // re-recorded or moved; nothing is written there any more.
@@ -421,6 +426,7 @@ export async function run(options: RunOptions): Promise<RunSummary> {
         ? {}
         : { hostEnvironment: options.hostEnvironment }),
       onLaunchSettled: settlePendingRecovery,
+      runId,
     });
     const damage = environmentDamageInput(result);
     let finalResult = result;
@@ -611,6 +617,11 @@ type OneTestOptions = {
    * skipped tests, which never launch.
    */
   onLaunchSettled?: (() => void) | undefined;
+  /**
+   * Consumer identity echoed onto the session evidence index
+   * (`ae.evidence.setConsumerRefs`, #157). Minted once per `run()`.
+   */
+  runId: string;
 };
 
 async function runOne(
@@ -662,6 +673,10 @@ async function runOne(
   // settlement (so teardown can close it) but the handle never reached the
   // local — the fixture is the only place it exists.
   let observedSession: AfterEffects | undefined;
+  // The test's evidence handle (#157): created with the context, used in
+  // the finally to finalize any recording the body left open before
+  // artifacts are collected.
+  let evidenceContext: EvidenceContext | undefined;
   let status: TestStatus = "passed";
   let failure: TestFailure | undefined;
   let artifacts: Artifact[] = [];
@@ -708,6 +723,19 @@ async function runOne(
       artifactDir: join(outputDir, "gui"),
     });
     const snapshotStore = snapshots;
+    evidenceContext = new EvidenceContext(session);
+    // Echo this test's consumer identity onto the evidence index. A host
+    // without the evidence surface simply has no index to annotate —
+    // absence is recorded by the index itself, never faked here.
+    try {
+      evidenceContext.setConsumerRefs({
+        testId: declaration.id,
+        runId: options.runId,
+        suite: "ae-test",
+      });
+    } catch {
+      // Unsupported host: no evidence index exists to carry the refs.
+    }
     let captureSequence = 0;
     const recordCapture = (provenance: PanelCaptureProvenance) =>
       fixture.fixture.attach(
@@ -738,6 +766,7 @@ async function runOne(
           () => fixture.revoked,
         );
       },
+      evidence: guardContext(evidenceContext, () => fixture.revoked),
       expect,
     };
     // A test's own budget wins; otherwise the run's; otherwise the default.
@@ -808,6 +837,18 @@ async function runOne(
     // Read before teardown clears the fixture's session: on an interrupted
     // launch this is the only handle to the AE that did start.
     observedSession = session ?? fixture.launchedSession();
+    // Finalize recordings the body left open BEFORE artifacts are read,
+    // so their segments land in the index the collection below projects.
+    // Best-effort and bounded per segment — a stop failure is evidence,
+    // never a reason to skip collection or teardown.
+    if (evidenceContext !== undefined) {
+      try {
+        await evidenceContext.stopActiveRecordings();
+      } catch {
+        // stopActiveRecordings reports per-segment errors itself; this
+        // catch only covers an unexpected throw outside that contract.
+      }
+    }
     // Collection is best-effort evidence: a failure here must never skip
     // teardown, so it is captured and teardown runs regardless.
     try {
