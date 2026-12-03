@@ -36,6 +36,7 @@ const PUBLIC_EXPORTS = [
   "REAL_TRANSPORT_KIND",
   "SnapshotStore",
   "TestContextRevokedError",
+  "TimelineExpectation",
   "TestFixture",
   "WorkspaceExpectation",
   "buildConformanceReport",

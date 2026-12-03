@@ -12,6 +12,7 @@ import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./
 import type { PanelExpectation, PanelExpectationTarget } from "./panel-expect.js";
 import type { InputExpectation, InputExpectationTarget } from "./input-expect.js";
 import type { EvidenceContext } from "./evidence.js";
+import type { TimelineExpectation, TimelineExpectationTarget } from "./timeline-expect.js";
 import type { WorkspaceExpectation, WorkspaceExpectationTarget } from "./workspace-expect.js";
 
 /**
@@ -114,6 +115,13 @@ export type TestContext = {
    * checkmark, panel frames, read-only XML — never on XML mutation.
    */
   expectWorkspace(workspace: WorkspaceExpectationTarget): WorkspaceExpectation;
+  /**
+   * Timeline/editing assertions (#156): pass the handle from
+   * `ae.timeline(locator)`. Ops are gated mutate-gui acts returning
+   * `TimelineOpRecord`s; verdict/tolerance/selection assertions judge
+   * the recorded oracle, never a DOM-side shortcut.
+   */
+  expectTimeline(timeline: TimelineExpectationTarget): TimelineExpectation;
   /**
    * Assertions, provided per test like every other fixture. Taking it from the
    * context rather than importing it keeps a spec free of module-level state,

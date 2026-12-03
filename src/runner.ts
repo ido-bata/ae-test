@@ -44,6 +44,7 @@ import {
 } from "./fixture.js";
 import { DEFAULT_TIMEOUT_MS, clearRegistry, projectRelative, setDeclaringFile } from "./registry.js";
 import { InputExpectation } from "./input-expect.js";
+import { TimelineExpectation } from "./timeline-expect.js";
 import { SnapshotStore } from "./snapshot.js";
 import {
   FAKE_TRANSPORT_KIND,
@@ -780,6 +781,12 @@ async function runOne(
           throw new TestContextRevokedError();
         }
         return guardContext(new WorkspaceExpectation(workspace), () => fixture.revoked);
+      },
+      expectTimeline: (timeline) => {
+        if (fixture.revoked) {
+          throw new TestContextRevokedError();
+        }
+        return guardContext(new TimelineExpectation(timeline), () => fixture.revoked);
       },
       expect,
     };
