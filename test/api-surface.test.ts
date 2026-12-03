@@ -36,6 +36,7 @@ const PUBLIC_EXPORTS = [
   "SnapshotStore",
   "TestContextRevokedError",
   "TestFixture",
+  "WorkspaceExpectation",
   "buildConformanceReport",
   "circuitBreakerLimitsFromConfig",
   "clearRegistry",

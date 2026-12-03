@@ -11,6 +11,7 @@ import type { BudgetSnapshot, ContinuationDecision } from "./circuit-breaker.js"
 import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./expect.js";
 import type { PanelExpectation, PanelExpectationTarget } from "./panel-expect.js";
 import type { EvidenceContext } from "./evidence.js";
+import type { WorkspaceExpectation, WorkspaceExpectationTarget } from "./workspace-expect.js";
 
 /**
  * Transport kinds ae-a8n reports through the capability handshake. Only the
@@ -98,6 +99,13 @@ export type TestContext = {
    * lifecycle, same-run joins and the render-evidence channel guard.
    */
   readonly evidence: EvidenceContext;
+  /**
+   * Workspace assertions (#155): pass the handle from
+   * `ae.workspace()`. Observe-class reads pass through; switch/arrange/
+   * restore proofs are asserted on the recorded evidence — menu
+   * checkmark, panel frames, read-only XML — never on XML mutation.
+   */
+  expectWorkspace(workspace: WorkspaceExpectationTarget): WorkspaceExpectation;
   /**
    * Assertions, provided per test like every other fixture. Taking it from the
    * context rather than importing it keeps a spec free of module-level state,

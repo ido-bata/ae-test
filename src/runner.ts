@@ -35,6 +35,7 @@ import {
 } from "./conformance.js";
 import { guardContext, guardSession } from "./context-guard.js";
 import { EvidenceContext } from "./evidence.js";
+import { WorkspaceExpectation } from "./workspace-expect.js";
 import {
   HostNotOwnedError,
   TestContextRevokedError,
@@ -767,6 +768,12 @@ async function runOne(
         );
       },
       evidence: guardContext(evidenceContext, () => fixture.revoked),
+      expectWorkspace: (workspace) => {
+        if (fixture.revoked) {
+          throw new TestContextRevokedError();
+        }
+        return guardContext(new WorkspaceExpectation(workspace), () => fixture.revoked);
+      },
       expect,
     };
     // A test's own budget wins; otherwise the run's; otherwise the default.
