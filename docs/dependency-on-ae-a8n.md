@@ -3,7 +3,7 @@
 From npm, as one exact published version:
 
 ```json
-"@ido-bata/ae-a8n": "0.6.0"
+"@ido-bata/ae-a8n": "0.7.0"
 ```
 
 - **Exact, not a range.** It is an early-development `0.x` release, and a
@@ -44,7 +44,15 @@ ended.
 
 ## History
 
-- `0.6.0` (this pin) is the `release-0-6-0` train: the GUI Supervision
+- `0.7.0` (this pin) is the `release-0-7-0` train: Resilient Execution
+  (Program #337) — per-operation contracts with declared effect scope
+  and an execution store, supervision independent axes, UNKNOWN
+  non-resend enforcement, a bounded modal-recovery ladder, and a gated
+  experimental GUI surface (panels, workspace, timeline, menus, input,
+  recording) whose capabilities report their own verification level.
+  ae-test does not consume the new surfaces yet; the owned-session lane
+  remains the primary path.
+- `0.6.0` was the `release-0-6-0` train: the GUI Supervision
   feature release (ae-a8n Epic #278) — durable supervision state
   (`ae.supervisionState()`, `ae-a8n supervise`), a detached
   observation-only supervisor, macOS/Windows GUI probes, measured safe
