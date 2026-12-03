@@ -2,17 +2,20 @@
 
 ## 1.3.0
 
-`@ido-bata/ae-a8n` pin moves `0.5.0` → `0.7.0` exactly (#142, #148), and
-the suite gains a circuit breaker for environment damage (#149, #150;
-Parent #143). ae-test picks up ae-a8n
+`@ido-bata/ae-a8n` pin moves `0.5.0` → `0.7.0` exactly (#142, #148), the
+suite gains a circuit breaker for environment damage and recovery
+continuation (#149, #150, #151; Parent #143), and the GUI vertical
+slices land as consumer-facing DSL and evidence surfaces (#152–#157;
+Parent ae-a8n#337). ae-test picks up ae-a8n
 0.6.0's GUI Supervision feature release (`release-0-6-0` train, ae-a8n
 Epic #278) and 0.7.0's Resilient Execution release (`release-0-7-0`
 train, Program #337: per-operation contracts, supervision independent
 axes, UNKNOWN non-resend, bounded modal recovery, and an experimental
-gated GUI surface). ae-test does not consume the new surfaces yet; the
-owned-session lane remains the primary path.
+gated GUI surface). The owned-session lane remains the primary path;
+the new GUI DSL surfaces classify honestly — a capability the host
+does not vend reports `unavailable`/`refused`, never a silent pass.
 
-### Suite circuit breaker (#149, #150)
+### Suite circuit breaker and recovery continuation (#149, #150, #151)
 
 - `src/circuit-breaker.ts`: pure continue/blocked/abort decision model
   for environment damage, with suite-lifetime budgets (consecutive
@@ -26,11 +29,49 @@ owned-session lane remains the primary path.
   Foreign or unproven hosts (`failure.ownership`) abort immediately.
   Body failures (assertions, timeouts) never count as environment
   damage.
+- Recovery continuation: the runner/fixture/context-guard/report carry
+  structured continuation decisions so a recovered session resumes the
+  suite instead of restarting it; `test/recovery-continuation.test.ts`
+  fault injection suite (#151) pins the behavior.
 - Reporting: damaging results and halt-blocked results carry a
   `continuation` decision; `report.json` gains a top-level
   `circuitBreaker` budget snapshot. `ae-test.config.json` accepts a
   `circuitBreaker` section; `RunOptions.circuitBreaker` overrides
   programmatically.
+
+### GUI capability DSL and evidence surfaces (#152–#157)
+
+- `expectPanel` (#152, PR #164): panel size and GUI snapshot
+  assertions against a dedicated `gui/` baseline namespace, with
+  capture provenance recorded as artifacts; honest `unavailable` /
+  `refused` classification when the host cannot vend the surface.
+- `expectInput` (#154, PR #167): IME/input audit assertions —
+  `identify`/`imeMode`/`compositionObserve`/`clipboard` observe
+  passthrough, `toHaveVerdict` on the audit record, and
+  `toHaveOsImeEvidence` requiring Tier-1b OS IME evidence so DOM/CDP
+  value assignment cannot pass as real IME input.
+- `expectTimeline` (#156, PR #168): timeline scrub/select/keyframe
+  verdict assertions with frame tolerance.
+- `expectWorkspace` (#155, PR #169): workspace arrange/restore proof
+  assertions.
+- `context.evidence` (#157, PR #166): evidence index consumer
+  integration — `document()`/`consumerRefs()`/`artifacts()`/`join()`,
+  `channelOf()` + `requireRenderEvidence()` (Channel S can never pass
+  as render proof), `startRecording`/`stopRecording` with teardown
+  stop for forgotten segments, and index artifacts collected into
+  `report.artifacts[]` deduplicated with kind preserved.
+- Real-host acceptance slice (#153, PR #165):
+  `examples/consumer/real-host/` ships a packed-consumer panel
+  vertical slice — fixture HostExtension, panel spec, dedicated
+  config — verified on real After Effects 26.5.3x9 (baseline +
+  compare runs 2/2 pass, `cleanup.status=ok`, measured OS-frame
+  geometry 400×324 → 520×380 → restored).
+
+### Docs
+
+- #162 (PR #163): `docs/` now separates the runner dependency
+  gate from GUI capability gates so consumers can tell which
+  `ae-a8n` surface a DSL assertion actually needs.
 
 ### Verification
 
@@ -39,13 +80,18 @@ owned-session lane remains the primary path.
   `sha512-7DRdDQho+sAqu9ApmPvpUeKfydwwWYty3wF0aAi0uRuPK7l05j9svXRKfsNXyChS74xv0bdZr5yKPZ+T4T5N9Q==`)
   resolved by `npm ci`, and `npm run check:package` green — the packed
   consumer reports "ae-a8n 0.7.0 from the registry".
-- `npm run check` locally: build/typecheck/lint green; the 245-test
-  suite passed in full (21 files). The timing-sensitive
-  `test/lifecycle.test.ts` flake observed during the 0.6.0 bump did not
-  reproduce in this run.
-- Real After Effects verification against `0.7.0` has not been run;
-  comprehensive real-host acceptance is deferred to the release
-  candidate, per `docs/dependency-on-ae-a8n.md`.
+- `npm run check` locally: build/typecheck/lint green; the suite
+  passes in full.
+- `verified on real host` (scoped): the #153 packed-consumer panel
+  slice ran end-to-end on real After Effects 26.5.3x9 — identify,
+  `toHaveSize`, `toMatchSnapshot` (gui/ namespace), gated
+  `panel.resize`, restore, and session-health follow-up, with honest
+  failure evidence on stale snapshot and wrong size. Evidence recorded
+  on ae-test#153.
+- The remaining GUI DSL surfaces (`expectInput`, `expectTimeline`,
+  `expectWorkspace`, `context.evidence`) are `automated test` +
+  `fake/mock only` in this release; their real-host acceptance is
+  deferred to the release candidate per `docs/verification.md`.
 
 ## 1.2.1
 
