@@ -27,6 +27,8 @@ const PUBLIC_EXPORTS = [
   "DEFAULT_RESULTS_DIR",
   "DEFAULT_SPEC_PATTERNS",
   "DEFAULT_TIMEOUT_MS",
+  "EvidenceContext",
+  "EvidenceError",
   "FAKE_TRANSPORT_KIND",
   "HostNotOwnedError",
   "InputExpectation",
