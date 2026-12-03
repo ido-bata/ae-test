@@ -34,6 +34,8 @@ export {
 export { SnapshotStore } from "./snapshot.js";
 export type { SnapshotStoreOptions } from "./snapshot.js";
 export { PanelExpectation } from "./panel-expect.js";
+export { TimelineExpectation } from "./timeline-expect.js";
+export type { TimelineExpectationTarget } from "./timeline-expect.js";
 export type {
   PanelCaptureProvenance,
   PanelExpectationOptions,

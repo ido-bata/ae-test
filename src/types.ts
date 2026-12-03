@@ -10,6 +10,7 @@ import type { AfterEffects, RenderedFrame, TraceEvent } from "@ido-bata/ae-a8n";
 import type { BudgetSnapshot, ContinuationDecision } from "./circuit-breaker.js";
 import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./expect.js";
 import type { PanelExpectation, PanelExpectationTarget } from "./panel-expect.js";
+import type { TimelineExpectation, TimelineExpectationTarget } from "./timeline-expect.js";
 
 /**
  * Transport kinds ae-a8n reports through the capability handshake. Only the
@@ -91,6 +92,13 @@ export type TestContext = {
    * attachments so a compared screenshot is always inspectable.
    */
   expectPanel(panel: PanelExpectationTarget): PanelExpectation;
+  /**
+   * Timeline/editing assertions (#156): pass the handle from
+   * `ae.timeline(locator)`. Ops are gated mutate-gui acts returning
+   * `TimelineOpRecord`s; verdict/tolerance/selection assertions judge
+   * the recorded oracle, never a DOM-side shortcut.
+   */
+  expectTimeline(timeline: TimelineExpectationTarget): TimelineExpectation;
   /**
    * Assertions, provided per test like every other fixture. Taking it from the
    * context rather than importing it keeps a spec free of module-level state,
