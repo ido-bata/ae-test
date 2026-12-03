@@ -31,6 +31,7 @@ const PUBLIC_EXPORTS = [
   "EvidenceError",
   "FAKE_TRANSPORT_KIND",
   "HostNotOwnedError",
+  "InputExpectation",
   "PanelExpectation",
   "REAL_TRANSPORT_KIND",
   "SnapshotStore",
