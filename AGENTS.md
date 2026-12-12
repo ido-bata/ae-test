@@ -32,12 +32,12 @@ The layering rule: `ae-test → ae-a8n → After Effects`. Do not reach past `ae
 
 ## Specs and build
 
-- Specs live in `specs/` and import the **built** entry point (`../dist/index.js`), not `src/`, so they run under plain Node with no TypeScript loader. Build before running them (`npm run build`); `npm test` and `npm run ae-test` both do.
+- Specs live in `fixtures/` and import the **built** entry point (`../dist/index.js`), not `src/`, so they run under plain Node with no TypeScript loader. Build before running them (`npm run build`); `npm test` and `npm run ae-test` both do.
 - The fake host is opt-in and explicit (`--fake-host`). Never make it a silent default: a suite that quietly stopped exercising the real thing would go green while proving nothing.
 
 ## Delivery
 
-- `main` = released state. The current integration line is the open `release/*` branch (currently `release/1.3.0`); independent ticket PRs target that release branch while it is unfrozen. Once a release branch is frozen at a candidate SHA, only release-blocking fixes land — non-blocking tickets wait for the next release line. `release/* -> main` PRs are release-class.
+- `main` = released state. The current integration line is the open `release/*` branch (currently `release/1.4.0`); independent ticket PRs target that release branch while it is unfrozen. Once a release branch is frozen at a candidate SHA, only release-blocking fixes land — non-blocking tickets wait for the next release line. `release/* -> main` PRs are release-class.
 - 1 top-level Issue = 1 number-only branch = 1 ticket PR.
 - Publish the branch and open a **Draft PR** immediately after the first meaningful commit.
 - PR landing is **merge commit only** (squash/rebase disabled at the repository level).
@@ -52,6 +52,14 @@ The layering rule: `ae-test → ae-a8n → After Effects`. Do not reach past `ae
 Package manager は **npm**（`package-lock.json`、CI は `npm ci`）。組織共通ルールの Bun 既定からの deviation であり、lockfile integrity と `npm ci` の再現性を優先する。移行する場合は lockfile・CI・docs をまとめて変更する別 ticket とする。
 
 Worktree を使う場合、作成・削除は必ず `mise run worktree:setup` / `mise run worktree:teardown` を通す（`.config/wt.toml` が Worktrunk hook として配線済み。plain `git worktree` でも同じ入口を手で呼ぶ）。詳細は `worktree-workflow` Skill。
+
+## Native debug admission（必須）
+
+実機の After Effects 起動・観測・GUI 操作・real-host example に関わる経路へ着手する前に、最新正式 [aude-skills](https://github.com/rebuildup/aude-skills/releases/latest) の `debug-execution` と該当 platform / hard-timeout references を読む。正式導入・lock・実行境界の受入条件は [#173](https://github.com/ido-bata/ae-test/issues/173) を正本とし、入口一覧と資格状態は [`docs/debug-admission.md`](docs/debug-admission.md)、機械可読の正本は `debug-routes.json`。
+
+- 等価な headless / fake-host / CLI/API を優先。qualified でない経路は `AfterEffects.launch` 前に BLOCKED(`RouteAdmissionError`、report の `failure.admission`)。fixture teardown の residual が present/unknown なら run 全体を quarantine し、手動 `RouteGate.reconcile()` まで再入場を拒否する。
+- 非標準 GUI、直接/間接の生 OS 入力、activation、clipboard、権限付与は現在 interaction の方法・対象・時間・scope 別の明示認可を必要とする。idle、過去認可、委譲、release gate、製品の permit は代替しない。ユーザーの AE を終了しない。
+- AE 操作は `ae-a8n` へ委譲し、独自の raw GUI bridge / Cua 重複 adapter を作らない。GUI assertion は操作結果の自己申告でなく独立 oracle で検証する。
 
 ## Verification taxonomy and evidence levels
 
@@ -86,6 +94,7 @@ Skill の実体は `.agents/skills/<name>/SKILL.md`（agent 別 directory へ同
 | design-before-build | `design-refinement` | 非自明な feature / architecture / product design の実装前整理 |
 | engineering-decisions | `engineering-decisions` | 実装判断の優先順位と user escalation の境界 |
 | debugging | `diagnosing-bugs` | 再現できる失敗・性能退行の診断 loop |
+| native-debug-admission | `debug-execution` | 実機 AE 起動・観測・GUI・real-host example へ着手する前（「Native debug admission」節が正本） |
 | tdd（手動） | `tdd` — `.agents/skills/tdd/SKILL.md` | user が明示した時、または安い局所 test target がある bug fix のみ |
 | code-review | `code-review` | fixed point からの diff を Standards / Spec の2軸でレビュー |
 | correctness | `correctness-assurance` | runner / fixture / teardown 等の重要な不変条件の保証設計 |

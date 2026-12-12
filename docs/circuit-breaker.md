@@ -13,7 +13,7 @@ fault injection による検証は #151 の範囲。
 
 ## 判定の型
 
-`assessEnvironmentDamage` は環境破損イベントごとに `ContinuationDecision` を返す。
+`assessEnvDamage` は環境破損イベントごとに `ContinuationDecision` を返す。
 
 | verdict | 意味 |
 | --- | --- |
@@ -51,7 +51,7 @@ Issue の要求どおりである。
 
 | 設定 | 既定値 | 意味 |
 | --- | --- | --- |
-| `maxConsecutiveEnvironmentDamage` | 3 | 連続して復旧継続してよい環境破損の回数。到達したイベントで `abort`（既定では最大 2 回の連続復旧） |
+| `maxConsecutiveEnvDamage` | 3 | 連続して復旧継続してよい環境破損の回数。到達したイベントで `abort`（既定では最大 2 回の連続復旧） |
 | `maxTotalRecoveries` | 8 | suite 全体で試行できる復旧の総回数 |
 | `totalRecoveryTimeBudgetMs` | 900000 (15分) | 全復旧試行の合計 wall-clock 予算 |
 | `minRemainingDeadlineMs` | 60000 (1分) | もう 1 回の復旧を正当化するために、最も厳しい operation/session/test scope の残余期限が必要とする下限 |
@@ -74,7 +74,7 @@ injection suite で各 fault の実測コストを取り、必要なら改訂す
 ```json
 {
   "circuitBreaker": {
-    "maxConsecutiveEnvironmentDamage": 3,
+    "maxConsecutiveEnvDamage": 3,
     "maxTotalRecoveries": 8,
     "totalRecoveryTimeBudgetMs": 900000,
     "minRemainingDeadlineMs": 60000
@@ -137,7 +137,7 @@ conformance catalog で blocked になる宣言も予算計算には含める（
 
 ## 上流契約との対応
 
-入力の語彙 `EnvironmentFault` は ae-a8n #342 の anomaly 分類
+入力の語彙 `EnvFault` は ae-a8n #342 の anomaly 分類
 （`known-safe-modal` / `expected-modal` / `human-required-modal` /
 `unpressable-dialog` / `unknown-modal` / `process-gone` /
 `host-unresponsive` / `comms-lost` / `host-busy` / `cep-anomaly` /

@@ -1,0 +1,219 @@
+/**
+ * Debug-route admission and closure quarantine (issue #173).
+ *
+ * Deny fixtures prove unqualified/unknown/missing/malformed routes are
+ * refused before launch; fault fixtures prove a residual or unverifiable
+ * session closure quarantines the run's gate until reconcile. The fake
+ * host is in-process, so no real After Effects is involved.
+ */
+
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
+import type { HostTransport } from "@ido-bata/ae-a8n";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import {
+  clearRegistry,
+  loadRouteRecord,
+  parseRouteRecord,
+  RouteAdmissionError,
+  RouteGate,
+  ROUTE_RUNNER_FAKE_HOST,
+  ROUTE_RUNNER_REAL_HOST,
+  run,
+} from "../../dist/index.js";
+import type { RouteRecord, RunOptions } from "../../dist/index.js";
+
+const SHIPPED_RECORD_PATH = resolve(import.meta.dirname, "..", "..", "debug-routes.json");
+
+let dir: string;
+let specsDir: string;
+let projectDir: string;
+
+beforeEach(() => {
+  clearRegistry();
+  dir = mkdtempSync(join(tmpdir(), "ae-test-routes-"));
+  specsDir = join(dir, "specs");
+  projectDir = join(dir, "projects");
+  mkdirSync(specsDir, { recursive: true });
+  mkdirSync(projectDir, { recursive: true });
+  writeFileSync(join(projectDir, "fixture.aep"), "placeholder");
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function writeSpec(name: string, body: string): string {
+  const path = join(specsDir, name);
+  writeFileSync(
+    path,
+    `import { test, expect } from "${resolve(import.meta.dirname, "..", "..", "dist", "index.js")}";\n${body}`,
+    "utf-8",
+  );
+  return path;
+}
+
+const PASSING_SPEC = `
+test("passes", async ({ ae }) => {
+  expect(1).toBe(1);
+});
+`;
+
+function options(file: string, overrides: Partial<RunOptions> = {}): RunOptions {
+  return {
+    files: [file],
+    resultsDir: join(dir, "results"),
+    projectsDir: projectDir,
+    transport: new FakeAfterEffectsTransport(),
+    timeoutMs: 20_000,
+    ...overrides,
+  };
+}
+
+function route(
+  id: string,
+  qualification: "qualified" | "unqualified" | "unknown",
+): RouteRecord["routes"][number] {
+  return {
+    id,
+    platform: "any",
+    entrypoint: "test",
+    containment: "test",
+    deadline: "test",
+    ownership: "test",
+    evidence: "test",
+    qualification,
+    ...(qualification === "qualified" ? {} : { blockedReason: "fixture" }),
+  };
+}
+
+function record(...routes: RouteRecord["routes"]): RouteRecord {
+  return { version: 1, routes };
+}
+
+describe("parseRouteRecord", () => {
+  it("rejects malformed records", () => {
+    expect(() => parseRouteRecord("not json")).toThrow();
+    expect(() => parseRouteRecord('{"version":2,"routes":[]}')).toThrow();
+    expect(() => parseRouteRecord('{"version":1,"routes":[{"id":"x"}]}')).toThrow();
+  });
+});
+
+describe("the shipped route record", () => {
+  const gate = RouteGate.bundled();
+
+  it("qualifies only the in-process fake host", () => {
+    // Admitting is exercised through run(); a qualified route does not throw.
+    expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).not.toThrow();
+  });
+
+  it("denies the real-host route (NOT_RUN) and every GUI/input route", () => {
+    for (const id of [
+      ROUTE_RUNNER_REAL_HOST,
+      "example-real-host-consumer",
+      "gui-backend",
+      "foreground-input",
+      "transport:never-seen",
+    ]) {
+      expect(() => gate.admit(id)).toThrow(RouteAdmissionError);
+    }
+  });
+
+  it("is loadable and self-consistent", () => {
+    const rec = loadRouteRecord(SHIPPED_RECORD_PATH);
+    expect(rec.routes.length).toBeGreaterThan(0);
+    expect(rec.routes.find((r) => r.id === ROUTE_RUNNER_REAL_HOST)?.qualification).toBe("unknown");
+  });
+});
+
+describe("RouteGate quarantine", () => {
+  it("quarantines on present/unknown residuals and refuses re-admission until reconcile", () => {
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
+    gate.admit(ROUTE_RUNNER_FAKE_HOST);
+    gate.recordClosure(ROUTE_RUNNER_FAKE_HOST, "present");
+    expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).toThrow(/quarantined/);
+    gate.reconcile();
+    expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).not.toThrow();
+  });
+
+  it("does not quarantine on zero residual", () => {
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
+    gate.recordClosure(ROUTE_RUNNER_FAKE_HOST, "zero");
+    expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).not.toThrow();
+  });
+});
+
+describe("run() admission", () => {
+  it("runs the fake host under the shipped record", async () => {
+    const spec = writeSpec("pass.spec.ts", PASSING_SPEC);
+    const summary = await run(options(spec));
+    expect(summary.results[0]?.status).toBe("passed");
+  });
+
+  it("refuses the real-host route before launch and reports it as admission, not failure", async () => {
+    const spec = writeSpec("real.spec.ts", PASSING_SPEC);
+    // No transport => the real-host route, which is NOT_RUN in the record.
+    const { transport: _dropped, ...withoutTransport } = options(spec);
+    const summary = await run(withoutTransport);
+    const result = summary.results[0];
+    expect(result?.status).toBe("failed");
+    expect(result?.failure?.name).toBe("RouteAdmissionError");
+    expect(result?.failure?.admission?.route).toBe(ROUTE_RUNNER_REAL_HOST);
+    expect(result?.failure?.phase).toBe("launch");
+  });
+
+  it("refuses an unrecognized transport kind as an unlisted route", async () => {
+    class OtherTransport implements HostTransport {
+      readonly kind = "unlisted-transport";
+      available() {
+        return Promise.resolve(true);
+      }
+      launch() {
+        return Promise.resolve();
+      }
+      invoke() {
+        return Promise.reject(new Error("must not be invoked"));
+      }
+      ownership() {
+        return { kind: "unknown" as const, evidence: "test" };
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+    const spec = writeSpec("other.spec.ts", PASSING_SPEC);
+    const summary = await run(options(spec, { transport: new OtherTransport() }));
+    expect(summary.results[0]?.failure?.name).toBe("RouteAdmissionError");
+    expect(summary.results[0]?.failure?.admission?.route).toBe("transport:unlisted-transport");
+  });
+
+  it("quarantines the run when a session closes with unverifiable residual", async () => {
+    // A fake transport whose close reports failure => residual "unknown".
+    class BadCloseTransport extends FakeAfterEffectsTransport {
+      override close(): Promise<void> {
+        return Promise.reject(new Error("close outcome unknown"));
+      }
+    }
+    const gate = new RouteGate(
+      record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")),
+    );
+    const spec = writeSpec("badclose.spec.ts", PASSING_SPEC);
+    const first = await run(options(spec, { transport: new BadCloseTransport(), routeGate: gate }));
+    // The body passed; teardown failure is reported separately.
+    expect(first.results[0]?.cleanup?.status).toBe("failed");
+    expect(gate.quarantined).toBeDefined();
+    // A second test in a later run sharing the gate is refused pre-launch.
+    clearRegistry();
+    const spec2 = writeSpec("second.spec.ts", PASSING_SPEC);
+    const second = await run(
+      options(spec2, { transport: new FakeAfterEffectsTransport(), routeGate: gate }),
+    );
+    expect(second.results[0]?.failure?.name).toBe("RouteAdmissionError");
+    expect(second.results[0]?.failure?.admission?.reason).toContain("quarantined");
+    gate.reconcile();
+  });
+});

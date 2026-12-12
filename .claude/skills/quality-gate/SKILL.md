@@ -1,6 +1,18 @@
 ---
 name: quality-gate
 description: project固有のstack・framework・runtimeに合わせてquality gateと動作確認レベルを設計・実行・更新する時に使用する。
+keywords:
+  - release verification
+  - checks
+  - repeatable checks
+  - clean machine
+  - test suite
+  - ci
+  - quality gate
+  - verification
+  - lint
+  - test
+  - quality checks
 metadata:
   requires-skills: system-quality
 ---
@@ -9,7 +21,7 @@ metadata:
 
 ## 全体品質との接続
 
-[system-quality](../system-quality/SKILL.md) が扱う要求保存、アンチケース排除、改善比較をproject-local gateへ接続する。必要解析と自前コード・script・設定・Skillの適用範囲を照合し、無分類・未実行を成功にしない。違反混入は固有診断による拒否を確認し、crashやtimeoutは検出成功にしない。検査・抑制・対象除外・期待値の変更は信頼された比較元と照合する。候補自身がgateを変更・迂回できるなら独立強制は未成立である。
+[system-quality](https://github.com/rebuildup/aude-skills/blob/main/skills/system-quality/SKILL.md) が扱う要求保存、アンチケース排除、改善比較をproject-local gateへ接続する。必要解析と自前コード・script・設定・Skillの適用範囲を照合し、無分類・未実行を成功にしない。違反混入は固有診断による拒否を確認し、crashやtimeoutは検出成功にしない。検査・抑制・対象除外・期待値の変更は信頼された比較元と照合する。候補自身がgateを変更・迂回できるなら独立強制は未成立である。
 
 要求充足、既知違反の排除、実証された改善の取込みを区別する。必須の未成立条件や実証された劣位を残して完了にしない。検査合格は最適性の証明ではない。検査の実行段階は既存のstage契約に従い、早期検証とrelease検証を混同しない。
 
@@ -145,9 +157,9 @@ UI/UX、native platform、hardware integration等でautomationが十分でない
 
 manual verificationを暗黙の「見た感じOK」にしない。手順・期待結果・artifactを残す。
 
-UI/native変更で人間レビューが必要な場合は [visual/native review handoff](references/visual-review-handoff.md) に従う。非視覚taskへ一律適用しない。
+UI/native変更の視覚検証・レビュー handoff（検証摩擦低減・最終revision鮮度・機械検査の限界・独立コールドレビュー分離を含む）は [visual/native review handoff](references/visual-review-handoff.md) に従う。非視覚taskへ一律適用しない。
 
-複数OSで動作する対象は [execution placement](../../organization/execution-placement.md) を適用し、実OS/deviceで検証する。WSL/Windows/macOSは互換ではない。
+複数OSで動作する対象は [execution placement](https://github.com/rebuildup/aude-skills/blob/main/organization/execution-placement.md) を適用し、実OS/deviceで検証する。WSL/Windows/macOSは互換ではない。
 
 ### Verification Executor / native environment
 
@@ -196,7 +208,7 @@ unexpectedなtracked source/config mutationが確認されたvalidationは、cur
 | external API adapter | unit + contract/integration + failure-path test |
 | build/package/container | build/package + smoke |
 | frozen release candidate | full applicable integration + critical E2E/smoke + release-specific checks |
-| security fix | regression test + vulnerable-path verification + applicable integration/E2E + affected `security-audit` coverage revalidation when applicable |
+| security fix | regression test + vulnerable-path verification + applicable integration/E2E + affected [`security-audit`](https://github.com/rebuildup/aude-skills/blob/main/skills/security-audit/SKILL.md) coverage revalidation when applicable |
 
 これはfixed universal matrixではない。framework official guidanceとproject architectureでcompileする。詳細: [stage placement](references/verification-stage-placement.md)（ADR-0036）。
 
@@ -317,7 +329,7 @@ frameworkが特定領域をE2E/real runtimeで検証することを推奨する�
 
 ## 7.1 Delivery-estimation integration
 
-`agent-delivery-estimation` がdelivery forecastを行う場合、quality gateは次の観測値を提供できる形にする。
+[`agent-delivery-estimation`](https://github.com/rebuildup/aude-skills/blob/main/skills/agent-delivery-estimation/SKILL.md) がdelivery forecastを行う場合、quality gateは次の観測値を提供できる形にする。
 
 - validation level / required gate
 - CI started/completed duration
@@ -476,11 +488,17 @@ budgetはworkflow設計の代替ではない。
 
 ### 8.11 反復テストの適応的な頻度制御
 
-初期化・再整備時は既存runnerの差分実行とcacheを優先して調査する。必要であれば、**決定的な任意workerテスト**だけに履歴ベースの頻度減衰をopt-inで導入する（[実装例と適用条件](../../templates/quality/README.md)、ADR-0033）。
+初期化・再整備時は既存runnerの差分実行とcacheを優先して調査する。必要であれば、**決定的な任意workerテスト**だけに履歴ベースの頻度減衰をopt-inで導入する（[実装例と適用条件](https://github.com/rebuildup/aude-skills/blob/main/templates/quality/README.md)、ADR-0033）。
 
 検証入力・環境・commandの同一性が不明、または変更・失敗・履歴欠損時は実行する。延期は成功ではない。required worker / integration / CI / release / security / native / deviceのgateは減衰によって省略しない。
 
 quality profileに対象check、入力・環境の識別、最大間隔、強制実行入口、延期結果、測定・撤去条件を残す。状態はworkerごとに隔離し、他の環境へ流用しない。
+
+### 8.12 増分変更の構造品質
+
+新規実装・追加時はformatter・lint・型検査とは別に、[code-naming](https://github.com/rebuildup/aude-skills/blob/main/skills/code-naming/SKILL.md) と [system-quality](https://github.com/rebuildup/aude-skills/blob/main/skills/system-quality/SKILL.md) に基づき、影響範囲の新旧ファイル・兄弟entry・責務の所有者・import・利用側をコードで評価する。今回の変更が生んだ重複・曖昧な命名・階層不整合は、同じticketで解消する。後日のリファクタリングは受入の代わりにならない。
+
+機械判定可能な違反は低コストのproject-local検査で拒否する。新規Pythonスクリプト導入のPR差分検査とADR例外境界は [python-guard](references/python-guard.md)（実装: [check-python.mts](https://github.com/rebuildup/aude-skills/blob/main/scripts/quality/check-python.mts) / 根拠: [ADR-0001](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0001.md) §11）に従う。ファイル数や共通prefixだけで意味の良否を決めず、残る意味判断は実コードの差分と周辺構造で確認する。自己申告を独立強制と呼ばず、通常ticketへrelease候補のGUI・full E2Eを追加しない。
 
 ## 9. Worker gate
 
@@ -556,9 +574,15 @@ stack predecessorがreview/rebase/updateで変化した場合、affected downstr
 
 このreadiness gateを満たしたopen PRはDraftのまま残さず、速やかにReady for reviewへ遷移する。userからの明示的なReady化指示を待たない。PR作成時点ですでにこのgateを満たしている場合は最初からReadyとして作成し、形式的なDraft -> Ready往復を行わない。Draftはこのgate未達でimplementation/integrationがactiveな場合だけ使用する。
 
-**Readyはticket Doneではない。** ticket-class PRは`github-delivery` / ADR-0027に従ってそのままautonomous landingへ進み、target release trunk到達後のlinked Issue closeとsafe branch cleanupまで完了して初めてticket lifecycleが完遂する。release-classだけはReady後にexplicit release authorization gateで停止する。
+**Readyはticket Doneではない。** ticket-class PRは[`github-delivery`](https://github.com/rebuildup/aude-skills/blob/main/skills/github-delivery/SKILL.md) / ADR-0027に従ってそのままautonomous landingへ進み、target release trunk到達後のlinked Issue closeとsafe branch cleanupまで完了して初めてticket lifecycleが完遂する。release-classだけはReady後にexplicit release authorization gateで停止する。
+
+### 13.1 Review finding persistence / recurrence tracking
+
+GitHub への Issue / PR review 投稿が権限・rate-limit・validation・own-PR `REQUEST_CHANGES` 制約・network 障害で失敗した場合は、finding を揮発させず `scripts/review-findings/cli.mts`（詳細: [`scripts/review-findings/README.md`](https://github.com/rebuildup/aude-skills/blob/main/scripts/review-findings/README.md)）へ永続化する。再送時の重複起票防止・`own-pr-request-changes` 時のコメントフォールバック・40 桁 exact head SHA による解消検証・再発検出・scope 変更の owner 承認分離は同台帳で管理する。
 
 ## 14. False green禁止
+
+actual executionとreported claimの照合（fail-closedと0件実行silent passの区別、CI event/ref一致、prose invariant乖離防止）は [gate-honesty](references/gate-honesty.md) に従う。
 
 禁止:
 

@@ -1,12 +1,12 @@
 # Stage-specific verification placement
 
-- Layer: Practice. Decision: [ADR-0036](../../../docs/adr/ADR-0036.md)
-- Applicable to the [release-driven-solo profile](../../../organization/profiles/release-driven-solo.md); each repository compiles its own project-local quality profile.
+- Layer: Practice. Decision: [ADR-0036](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0036.md)
+- Applicable to the [release-driven-solo profile](https://github.com/rebuildup/aude-skills/blob/main/organization/profiles/release-driven-solo.md); each repository compiles its own project-local quality profile.
 - Read when deciding ticket acceptance, CI/branch-protection triggers, native GUI verification, release freeze, or migration of existing gates.
 
 ## The principle
 
-**Tests are not their execution schedule.** Keep cheap source-level evidence near code creation; require expensive end-to-end/native/package evidence at the release candidate where it protects the actual artifact. Never infer success from a skipped check. A release branch is not continuously release-ready.
+**Tests are not their execution schedule.** Keep cheap source-level evidence near code creation; require expensive end-to-end/native/package evidence at the release candidate where it protects the actual artifact. Never infer success from a skipped check. A release branch is not continuously release-ready. For debug execution route selection, including background Computer Use and modal/alert surfaces, use the installed [`debug-execution`](https://github.com/rebuildup/aude-skills/blob/main/skills/debug-execution/SKILL.md) skill when applicable; it does not change required evidence or stage.
 
 Every required check states `property`, `stage`, `trigger`, `cost`, `candidate SHA / artifact / environment identity`, and `failure semantics`. A required check is blocking *at its stage*, not at every earlier stage.
 
@@ -55,6 +55,6 @@ Normal ticket PR → release trunk is autonomous once its actual gate passes. Cu
 
 ## Real-world migration and evaluation
 
-Update canonical quality profiles, GitHub Actions, rulesets, hooks and Issue acceptance wording **together**. For every removed/moved mandatory check document the old failure mode, new stage, trigger, identity and evidence. Existing check names are not automatically valid after workflow changes. See [policy migration audit](../../../docs/audits/2026-11-16-verification-placement-audit.md).
+Update canonical quality profiles, GitHub Actions, rulesets, hooks and Issue acceptance wording **together**. For every removed/moved mandatory check document the old failure mode, new stage, trigger, identity and evidence. Existing check names are not automatically valid after workflow changes. See [policy migration audit](https://github.com/rebuildup/aude-skills/blob/main/docs/audits/2026-11-16-verification-placement-audit.md).
 
 Measure before and after: PR landing latency, CI runner-minutes, duplicate builds, GUI/device occupancy, freeze/test reruns, escaped defects, rollback and rework. Correct the policy if late defects and repairs outweigh saved feedback cost; there is no assumed universal optimum.

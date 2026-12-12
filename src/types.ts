@@ -8,12 +8,12 @@
 import type { AfterEffects, RenderedFrame, TraceEvent } from "@ido-bata/ae-a8n";
 
 import type { BudgetSnapshot, ContinuationDecision } from "./circuit-breaker.js";
-import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./expect.js";
-import type { PanelExpectation, PanelExpectationTarget } from "./panel-expect.js";
-import type { InputExpectation, InputExpectationTarget } from "./input-expect.js";
-import type { EvidenceContext } from "./evidence.js";
-import type { TimelineExpectation, TimelineExpectationTarget } from "./timeline-expect.js";
-import type { WorkspaceExpectation, WorkspaceExpectationTarget } from "./workspace-expect.js";
+import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./expectations/expect.js";
+import type { PanelExpectation, PanelExpectationTarget } from "./expectations/panel-expect.js";
+import type { InputExpectation, InputExpectationTarget } from "./expectations/input-expect.js";
+import type { EvidenceContext } from "./reporting/evidence.js";
+import type { TimelineExpectation, TimelineExpectationTarget } from "./expectations/timeline-expect.js";
+import type { WorkspaceExpectation, WorkspaceExpectationTarget } from "./expectations/workspace-expect.js";
 
 /**
  * Transport kinds ae-a8n reports through the capability handshake. Only the
@@ -237,6 +237,15 @@ export type TestFailure = {
     readonly quitReason?: string;
     /** Set when the refusal-time close itself threw; quit/quitReason are then absent. */
     readonly closeError?: string;
+  };
+  /**
+   * Set when the launch was refused by debug-route admission (issue #173):
+   * the route was unqualified, unknown, missing or the run was quarantined.
+   * Nothing was launched — this is not a test failure and not a skip.
+   */
+  readonly admission?: {
+    readonly route: string;
+    readonly reason: string;
   };
 };
 

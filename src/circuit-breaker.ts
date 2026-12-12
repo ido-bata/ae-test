@@ -30,7 +30,7 @@ import type { AeTestConfig } from "./config.js";
  * reports, error diagnostics and trace evidence. Keep the members aligned
  * with upstream; do not add ae-test-local kinds.
  */
-export type EnvironmentFault =
+export type EnvFault =
   | "known-safe-modal"
   | "expected-modal"
   | "human-required-modal"
@@ -48,7 +48,7 @@ export type EnvironmentFault =
  * an inference: a consumer that cannot prove a field must pass `false` (or
  * `evidenceComplete: false` when the judgement itself lacks evidence).
  */
-export type EnvironmentDamageFacts = {
+export type EnvDamageFacts = {
   /** The damage is proven to originate from this run's environment/test. */
   readonly attributed: boolean;
   /**
@@ -105,9 +105,9 @@ export type ContinuationReasonCode =
   /** The tightest remaining scope deadline cannot fit another recovery. */
   | "deadline-exceeded";
 
-export type EnvironmentDamageInput = {
-  readonly fault: EnvironmentFault;
-  readonly facts: EnvironmentDamageFacts;
+export type EnvDamageInput = {
+  readonly fault: EnvFault;
+  readonly facts: EnvDamageFacts;
   /**
    * The tightest remaining deadline across the operation/session/test
    * scopes involved, in milliseconds, when the caller can compute it.
@@ -118,7 +118,7 @@ export type EnvironmentDamageInput = {
 
 /** Suite-lifetime budget counters, for report recording (#150). */
 export type BudgetSnapshot = {
-  readonly consecutiveEnvironmentDamage: number;
+  readonly consecutiveEnvDamage: number;
   readonly totalRecoveries: number;
   readonly totalRecoveryMs: number;
   readonly limits: CircuitBreakerLimits;
@@ -129,7 +129,7 @@ export type ContinuationDecision = {
   readonly reason: ContinuationReasonCode;
   /** Human-readable explanation; the contract fields are verdict/reason. */
   readonly detail: string;
-  readonly fault: EnvironmentFault;
+  readonly fault: EnvFault;
   /** Budget state after this event was accounted. */
   readonly budget: BudgetSnapshot;
 };
@@ -144,7 +144,7 @@ export type CircuitBreakerLimits = {
    * The event that reaches this count aborts the suite — with the default
    * of 3, at most 2 consecutive recoveries run before the breaker opens.
    */
-  readonly maxConsecutiveEnvironmentDamage: number;
+  readonly maxConsecutiveEnvDamage: number;
   /** Total recovery attempts allowed per suite run. */
   readonly maxTotalRecoveries: number;
   /** Total wall-clock time allowed across all recovery attempts. */
@@ -157,7 +157,7 @@ export type CircuitBreakerLimits = {
 };
 
 export const DEFAULT_CIRCUIT_BREAKER_LIMITS: CircuitBreakerLimits = {
-  maxConsecutiveEnvironmentDamage: 3,
+  maxConsecutiveEnvDamage: 3,
   maxTotalRecoveries: 8,
   totalRecoveryTimeBudgetMs: 900_000,
   minRemainingDeadlineMs: 60_000,
@@ -170,7 +170,7 @@ function assertPositiveInteger(value: number, name: string): void {
 }
 
 function assertLimits(limits: CircuitBreakerLimits): CircuitBreakerLimits {
-  assertPositiveInteger(limits.maxConsecutiveEnvironmentDamage, "maxConsecutiveEnvironmentDamage");
+  assertPositiveInteger(limits.maxConsecutiveEnvDamage, "maxConsecutiveEnvDamage");
   assertPositiveInteger(limits.maxTotalRecoveries, "maxTotalRecoveries");
   if (!Number.isFinite(limits.totalRecoveryTimeBudgetMs) || limits.totalRecoveryTimeBudgetMs <= 0) {
     throw new RangeError(
@@ -191,7 +191,7 @@ function assertLimits(limits: CircuitBreakerLimits): CircuitBreakerLimits {
  * supervision reports, error diagnostics and trace data. Where upstream
  * cannot prove a fact, the default is the safe (`false`) answer.
  */
-export function defaultFactsForFault(fault: EnvironmentFault): EnvironmentDamageFacts {
+export function defaultFactsForFault(fault: EnvFault): EnvDamageFacts {
   switch (fault) {
     case "known-safe-modal":
     case "expected-modal":
@@ -286,7 +286,7 @@ export type SuiteCircuitBreaker = {
    * happened); total recoveries advance only on `continue`, because that
    * verdict commits the suite to one recovery attempt.
    */
-  assessEnvironmentDamage(input: EnvironmentDamageInput): ContinuationDecision;
+  assessEnvDamage(input: EnvDamageInput): ContinuationDecision;
   /**
    * Accounts elapsed wall-clock time for a recovery attempt that ran
    * after a `continue` verdict. Returns the updated budget snapshot.
@@ -320,12 +320,12 @@ export function createSuiteCircuitBreaker(
   limits?: Partial<CircuitBreakerLimits>,
 ): SuiteCircuitBreaker {
   const resolved = assertLimits({ ...DEFAULT_CIRCUIT_BREAKER_LIMITS, ...limits });
-  let consecutiveEnvironmentDamage = 0;
+  let consecutiveEnvDamage = 0;
   let totalRecoveries = 0;
   let totalRecoveryMs = 0;
 
   const snapshot = (): BudgetSnapshot => ({
-    consecutiveEnvironmentDamage,
+    consecutiveEnvDamage,
     totalRecoveries,
     totalRecoveryMs,
     limits: resolved,
@@ -335,7 +335,7 @@ export function createSuiteCircuitBreaker(
     verdict: ContinuationVerdict,
     reason: ContinuationReasonCode,
     detail: string,
-    fault: EnvironmentFault,
+    fault: EnvFault,
   ): ContinuationDecision => ({
     verdict,
     reason,
@@ -346,11 +346,11 @@ export function createSuiteCircuitBreaker(
 
   return {
     noteCleanTestCompletion() {
-      consecutiveEnvironmentDamage = 0;
+      consecutiveEnvDamage = 0;
     },
 
-    assessEnvironmentDamage(input) {
-      consecutiveEnvironmentDamage += 1;
+    assessEnvDamage(input) {
+      consecutiveEnvDamage += 1;
       const { facts } = input;
 
       // Evidence gate first: no proven facts, no judgement.
@@ -415,11 +415,11 @@ export function createSuiteCircuitBreaker(
       }
 
       // Budget gates, fixed priority order.
-      if (consecutiveEnvironmentDamage >= resolved.maxConsecutiveEnvironmentDamage) {
+      if (consecutiveEnvDamage >= resolved.maxConsecutiveEnvDamage) {
         return decide(
           "abort",
           "consecutive-damage-limit",
-          `${consecutiveEnvironmentDamage} consecutive environment-damage events reached the suite limit of ${resolved.maxConsecutiveEnvironmentDamage}`,
+          `${consecutiveEnvDamage} consecutive environment-damage events reached the suite limit of ${resolved.maxConsecutiveEnvDamage}`,
           input.fault,
         );
       }

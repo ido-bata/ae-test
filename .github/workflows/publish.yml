@@ -112,7 +112,7 @@ jobs:
       # `npm pack` succeeding is not evidence the package is usable: install
       # the tarball into a clean project and drive the public API from it.
       - name: Verify the tarball is usable as published
-        run: mise exec -- node scripts/check-packed-package.js
+        run: mise exec -- node scripts/tarball-check.js
 
       - name: Pack
         run: |
@@ -210,7 +210,7 @@ jobs:
   # #23). Manual dispatch only, never on tag push: npmjs stays canonical and
   # a version that is not live there is refused by the script. Idempotent —
   # an already-mirrored version is a no-op.
-  sync-github-packages:
+  github-packages:
     if: github.event_name == 'workflow_dispatch' && inputs.github_packages_version != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -252,4 +252,4 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_PACKAGES_VERSION: ${{ inputs.github_packages_version }}
-        run: mise exec -- node scripts/sync-github-packages.js "$GITHUB_PACKAGES_VERSION"
+        run: mise exec -- node scripts/github-packages.js "$GITHUB_PACKAGES_VERSION"

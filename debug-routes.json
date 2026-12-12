@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "routes": [
+    {
+      "id": "runner-fake-host",
+      "platform": "any",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n fake-in-process transport",
+      "containment": "No OS process is spawned: the fake host is an in-process transport inside the ae-test runner. The runner process itself is the boundary; per-test timeoutMs bounds the body and teardown is unconditional.",
+      "deadline": "T = per-test timeoutMs (test body budget, monotonic via runner timer); D = T + bounded drain + bounded teardown. A body that outlives its budget is revoked and teardown still runs.",
+      "ownership": "No host process exists to own; the session object is in-process and closed by fixture.teardown().",
+      "evidence": "Full vitest suite and conformance fake-host runs in CI on every platform (test/, conformance/).",
+      "qualification": "qualified"
+    },
+    {
+      "id": "runner-real-host",
+      "platform": "any",
+      "entrypoint": "src/fixture.ts#TestFixture.session -> AfterEffects.launch (ae-a8n) without fake transport",
+      "containment": "Delegated to the ae-a8n session boundary: owned-launch detection, session.close() teardown. ae-a8n does not yet provide an enforceable non-escape boundary for AE descendants (setsid/launchd/XPC helpers); this route does not claim one.",
+      "deadline": "T = launch timeoutMs + per-test timeoutMs; D = T + bounded drain + bounded teardown. No deadline enforcer independent of the ae-test process exists: if the runner dies, an launched AE is only covered by ae-a8n session ownership evidence, not an external deadline.",
+      "ownership": "ae-a8n session ownership (owned/attached/unknown) verified before use; only owned sessions are driven and closed.",
+      "evidence": "Historical real-host runs under docs/evidence/ (observation history only — not current qualification). No independent-enforcer or non-escape-containment fault fixtures exist.",
+      "qualification": "unknown",
+      "blockedReason": "NOT_RUN: hard-timeout contract qualification evidence is missing. Gaps: (1) no deadline enforcer independent of the ae-test process - runner death leaves a launched AE without an external deadline; (2) no enforceable non-escape containment for AE descendants on any platform (ae-a8n launch boundary does not yet provide Job Object/cgroup v2/qualified isolated execution); (3) no fault fixtures for detached-helper escape or controller death. Requalify only after those exist and are fault-tested."
+    },
+    {
+      "id": "example-real-host-consumer",
+      "platform": "darwin",
+      "entrypoint": "examples/real-host/panel.spec.mjs (incl. activateAfterEffects OS-level activation)",
+      "containment": "Same as runner-real-host plus direct OS-level GUI activation inside the spec body.",
+      "deadline": "Same as runner-real-host.",
+      "ownership": "Same as runner-real-host; the spec additionally performs foreground activation of the user's After Effects.",
+      "evidence": "docs/evidence real-host consumer runs (observation history only).",
+      "qualification": "unqualified",
+      "blockedReason": "Combines an unqualified real-host route with direct/indirect OS input (GUI activation) that requires explicit per-interaction owner authorization; no qualified backend or authorization record exists. Never a fallback for runner-real-host."
+    },
+    {
+      "id": "gui-backend",
+      "platform": "any",
+      "entrypoint": "none",
+      "containment": "none",
+      "deadline": "none",
+      "ownership": "none",
+      "evidence": "ae-test owns no GUI observation/action backend; GUI assertions consume ae-a8n session evidence and snapshots only.",
+      "qualification": "unqualified",
+      "blockedReason": "native GUI observation/action requires a separately qualified project entrypoint (macOS Cua Driver or the designated platform backend) and explicit owner authorization"
+    },
+    {
+      "id": "foreground-input",
+      "platform": "any",
+      "entrypoint": "none",
+      "containment": "none",
+      "deadline": "none",
+      "ownership": "none",
+      "evidence": "No synthetic or real OS input route exists or is permitted inside the runner.",
+      "qualification": "unqualified",
+      "blockedReason": "foreground/OS input is never a debug fallback and requires separate explicit current-interaction owner authorization"
+    }
+  ]
+}

@@ -15,6 +15,12 @@ import { basename, dirname, join, resolve } from "node:path";
 import { AfterEffects, type HostTransport } from "@ido-bata/ae-a8n";
 
 import {
+  RouteGate,
+  ROUTE_RUNNER_FAKE_HOST,
+  ROUTE_RUNNER_REAL_HOST,
+} from "./admission/route-gate.js";
+import {
+  FAKE_TRANSPORT_KIND,
   REAL_TRANSPORT_KIND,
   type Artifact,
   type CleanupOutcome,
@@ -113,7 +119,13 @@ export type FixtureOptions = {
    * Environment variables set inside the After Effects process before anything
    * else runs. Forwarded unchanged; applied only to a host this session owns.
    */
-  readonly hostEnvironment?: Readonly<Record<string, string>>;
+  readonly hostEnv?: Readonly<Record<string, string>>;
+  /**
+   * Debug-route gate shared by the whole run. Defaults to a per-fixture gate
+   * over the shipped `debug-routes.json`; the runner passes one gate so a
+   * residual closure quarantines every later session in the run.
+   */
+  readonly routeGate?: RouteGate;
 };
 
 export class TestFixture {
@@ -129,10 +141,19 @@ export class TestFixture {
    * see `revoke`.
    */
   #revoked = false;
+  readonly #routeGate: RouteGate;
+  readonly #routeId: string;
 
   constructor(info: TestInfo, options: FixtureOptions) {
     this.#info = info;
     this.#options = options;
+    this.#routeGate = options.routeGate ?? RouteGate.bundled();
+    this.#routeId =
+      options.transport === undefined
+        ? ROUTE_RUNNER_REAL_HOST
+        : options.transport.kind === FAKE_TRANSPORT_KIND
+          ? ROUTE_RUNNER_FAKE_HOST
+          : `transport:${options.transport.kind}`;
     mkdirSync(info.outputDir, { recursive: true });
   }
 
@@ -185,6 +206,11 @@ export class TestFixture {
    */
   async session(): Promise<AfterEffects> {
     if (this.#session === undefined) {
+      // Debug-route admission (issue #173): the route is decided by the
+      // transport before anything launches. An unqualified, unknown or
+      // unlisted route — including any transport kind this runner does not
+      // recognize — is refused here, distinct from a test failure.
+      this.#routeGate.admit(this.#routeId);
       const session = await AfterEffects.launch({
         sessionRoot: this.#info.outputDir,
         ...(this.#options.transport === undefined
@@ -196,9 +222,9 @@ export class TestFixture {
         ...(this.#options.installDir === undefined
           ? {}
           : { installDir: this.#options.installDir }),
-        ...(this.#options.hostEnvironment === undefined
+        ...(this.#options.hostEnv === undefined
           ? {}
-          : { hostEnvironment: this.#options.hostEnvironment }),
+          : { hostEnv: this.#options.hostEnv }),
         ...(this.#options.timeoutMs === undefined
           ? {}
           : { timeoutMs: this.#options.timeoutMs }),
@@ -252,8 +278,10 @@ export class TestFixture {
     if (session === undefined) {
       return undefined;
     }
+    let residual: "zero" | "present" | "unknown" = "unknown";
     try {
       const result = await session.close({ unsavedChanges: "discard" });
+      residual = result.quit ? "zero" : "present";
       if (!result.quit) {
         return {
           status: "failed",
@@ -263,11 +291,16 @@ export class TestFixture {
       }
       return { status: "ok", quit: true };
     } catch (error) {
+      residual = "unknown";
       return {
         status: "failed",
         name: error instanceof Error ? error.name : "Error",
         message: error instanceof Error ? error.message : String(error),
       };
+    } finally {
+      // Residual or unverifiable closure quarantines the run's gate: an
+      // unknown outcome never self-heals into re-admission.
+      this.#routeGate.recordClosure(this.#routeId, residual);
     }
   }
 

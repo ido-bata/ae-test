@@ -15,37 +15,38 @@ import { pathToFileURL } from "node:url";
 
 import type { AfterEffects, HostTransport } from "@ido-bata/ae-a8n";
 
-import { expect, expectFrame } from "./expect.js";
+import { expect, expectFrame } from "./expectations/expect.js";
 import {
   PanelExpectation,
   type PanelCaptureProvenance,
-} from "./panel-expect.js";
+} from "./expectations/panel-expect.js";
 import {
   createSuiteCircuitBreaker,
   type ContinuationDecision,
-  type EnvironmentDamageInput,
+  type EnvDamageInput,
 } from "./circuit-breaker.js";
 import type { CircuitBreakerLimits } from "./circuit-breaker.js";
 import {
-  environmentBlockReason,
+  envBlockReason,
   loadCapabilityCatalog,
   writeConformanceReport,
   type CapabilityCatalogIndex,
   type ConformanceRunOptions,
-} from "./conformance.js";
+} from "./capability/conformance.js";
 import { guardContext, guardSession } from "./context-guard.js";
-import { EvidenceContext } from "./evidence.js";
-import { WorkspaceExpectation } from "./workspace-expect.js";
+import { EvidenceContext } from "./reporting/evidence.js";
+import { WorkspaceExpectation } from "./expectations/workspace-expect.js";
 import {
   HostNotOwnedError,
   TestContextRevokedError,
   TestFixture,
   type FixtureOptions,
 } from "./fixture.js";
+import { RouteAdmissionError, RouteGate } from "./admission/route-gate.js";
 import { DEFAULT_TIMEOUT_MS, clearRegistry, projectRelative, setDeclaringFile } from "./registry.js";
-import { InputExpectation } from "./input-expect.js";
-import { TimelineExpectation } from "./timeline-expect.js";
-import { SnapshotStore } from "./snapshot.js";
+import { InputExpectation } from "./expectations/input-expect.js";
+import { TimelineExpectation } from "./expectations/timeline-expect.js";
+import { SnapshotStore } from "./reporting/snapshot.js";
 import {
   FAKE_TRANSPORT_KIND,
   REAL_TRANSPORT_KIND,
@@ -65,7 +66,7 @@ export const DEFAULT_RESULTS_DIR = ".ae-test-results";
 /**
  * Where snapshot baselines live by default: a directory meant to be committed,
  * unlike the results directory. The runner groups baselines into per-
- * environment subdirectories underneath it (see `snapshotEnvironmentKey`).
+ * environment subdirectories underneath it (see `snapshotEnvKey`).
  */
 export const DEFAULT_BASELINE_DIR = "__snapshots__";
 
@@ -100,7 +101,7 @@ export type RunOptions = {
   /** Explicit After Effects installation; omit to discover one. */
   readonly installDir?: string;
   /** Variables set inside the After Effects process before anything else runs. */
-  readonly hostEnvironment?: Readonly<Record<string, string>>;
+  readonly hostEnv?: Readonly<Record<string, string>>;
   /** Called after each test, for progress output. */
   readonly onResult?: (result: TestResult) => void;
   /**
@@ -129,6 +130,11 @@ export type RunOptions = {
    * `ae-test.config.json`'s `circuitBreaker` key.
    */
   readonly circuitBreaker?: Partial<CircuitBreakerLimits>;
+  /**
+   * Debug-route gate shared by every fixture in the run. Defaults to the
+   * shipped `debug-routes.json` record; tests inject a fixture record.
+   */
+  readonly routeGate?: RouteGate;
 };
 
 /**
@@ -141,7 +147,7 @@ export type RunOptions = {
  * everywhere by construction, so keying it by OS would only fragment
  * baselines; its kind alone is the namespace.
  */
-function snapshotEnvironmentKey(
+function snapshotEnvKey(
   transport: HostTransport | undefined,
   session: AfterEffects,
 ): string {
@@ -302,6 +308,9 @@ export async function run(options: RunOptions): Promise<RunSummary> {
 
   const resultsDir = resolve(options.resultsDir ?? DEFAULT_RESULTS_DIR);
   const reportPath = join(resultsDir, "report.json");
+  // One admission gate per run: a residual or unverifiable session closure
+  // quarantines every later launch, not just the test that caused it.
+  const routeGate = options.routeGate ?? RouteGate.bundled();
   // One id per run, echoed onto every test's evidence index so captures,
   // recordings, trace rows and render outputs join on a shared identity.
   const runId = randomUUID();
@@ -388,15 +397,15 @@ export async function run(options: RunOptions): Promise<RunSummary> {
     // every capability the test claims is incompatible here, running it
     // would only manufacture a failure (or worse, a pass) against an
     // environment the catalog says cannot work — report it blocked instead.
-    const environmentBlock =
+    const envBlock =
       conformanceCatalog === undefined || declaration.skip
         ? undefined
-        : environmentBlockReason(declaration.capabilities, conformanceCatalog, {
+        : envBlockReason(declaration.capabilities, conformanceCatalog, {
             os: process.platform,
             arch: process.arch,
           });
     const blockReason =
-      environmentBlock ??
+      envBlock ??
       continuationHalt?.reason ??
       (options.signal?.aborted === true && !declaration.skip
         ? "the run was interrupted before this test started"
@@ -425,17 +434,18 @@ export async function run(options: RunOptions): Promise<RunSummary> {
       ...(options.transport === undefined ? {} : { transport: options.transport }),
       ...(options.hostScript === undefined ? {} : { hostScript: options.hostScript }),
       ...(options.installDir === undefined ? {} : { installDir: options.installDir }),
-      ...(options.hostEnvironment === undefined
+      ...(options.hostEnv === undefined
         ? {}
-        : { hostEnvironment: options.hostEnvironment }),
+        : { hostEnv: options.hostEnv }),
       onLaunchSettled: settlePendingRecovery,
       runId,
+      routeGate,
     });
-    const damage = environmentDamageInput(result);
+    const damage = envDamageInput(result);
     let finalResult = result;
     if (damage !== null) {
       const remainingDeadlineMs = nextRunnableBudgetMs(declared, index, options);
-      const decision = breaker.assessEnvironmentDamage({
+      const decision = breaker.assessEnvDamage({
         ...damage,
         ...(remainingDeadlineMs === undefined ? {} : { remainingDeadlineMs }),
       });
@@ -525,7 +535,7 @@ function blockedResult(
  * test gets a fresh session regardless. Widening detection is #151's
  * fault-injection work, not this ticket's.
  */
-function environmentDamageInput(result: TestResult): EnvironmentDamageInput | null {
+function envDamageInput(result: TestResult): EnvDamageInput | null {
   if (result.cleanup?.status === "failed") {
     return {
       fault: "unknown",
@@ -611,7 +621,7 @@ type OneTestOptions = {
   transport?: HostTransport;
   hostScript?: string;
   installDir?: string;
-  hostEnvironment?: Readonly<Record<string, string>>;
+  hostEnv?: Readonly<Record<string, string>>;
   updateSnapshots: boolean;
   /**
    * Internal hook (Issue #150): fired once when this test's session launch
@@ -625,6 +635,8 @@ type OneTestOptions = {
    * (`ae.evidence.setConsumerRefs`, #157). Minted once per `run()`.
    */
   runId: string;
+  /** Debug-route gate shared by every fixture in the run. */
+  routeGate: RouteGate;
 };
 
 async function runOne(
@@ -663,9 +675,10 @@ async function runOne(
     ...(options.transport === undefined ? {} : { transport: options.transport }),
     ...(options.hostScript === undefined ? {} : { hostScript: options.hostScript }),
     ...(options.installDir === undefined ? {} : { installDir: options.installDir }),
-    ...(options.hostEnvironment === undefined
+    ...(options.hostEnv === undefined
       ? {}
-      : { hostEnvironment: options.hostEnvironment }),
+      : { hostEnv: options.hostEnv }),
+    routeGate: options.routeGate,
   };
   const fixture = new TestFixture(testInfo, fixtureOptions);
   const testId = declaration.id.replace(/[^a-zA-Z0-9._-]+/g, "-");
@@ -703,12 +716,12 @@ async function runOne(
     // The baseline directory is environment-scoped, and the environment is
     // only fully known once the session is up: the transport kind up front,
     // the host's own version from the launch probe.
-    const environmentDir = join(
+    const envDir = join(
       options.baselineRoot,
-      snapshotEnvironmentKey(options.transport, session),
+      snapshotEnvKey(options.transport, session),
     );
     snapshots = new SnapshotStore({
-      dir: environmentDir,
+      dir: envDir,
       legacyDir: options.legacySnapshotsDir,
       testId,
       update: options.updateSnapshots,
@@ -720,7 +733,7 @@ async function runOne(
     // evidence lands under `gui/` too, so a same-named render and capture
     // cannot overwrite each other's diagnostics.
     const guiSnapshots = new SnapshotStore({
-      dir: join(environmentDir, "gui"),
+      dir: join(envDir, "gui"),
       testId,
       update: options.updateSnapshots,
       artifactDir: join(outputDir, "gui"),
@@ -1097,11 +1110,19 @@ function describeFailure(error: unknown, session: AfterEffects | undefined): Tes
           ...(error.closeError === undefined ? {} : { closeError: error.closeError }),
         }
       : undefined;
+  // An admission refusal is structured like the ownership refusal: the
+  // report reader must tell "the route was never qualified" apart from a
+  // test that ran and failed.
+  const admission =
+    error instanceof RouteAdmissionError
+      ? { route: error.routeId, reason: error.reason }
+      : undefined;
   return {
     name,
     message,
     ...(stack === undefined ? {} : { stack }),
     ...(ownership === undefined ? {} : { ownership }),
+    ...(admission === undefined ? {} : { admission }),
     lastOperations,
   };
 }

@@ -25,9 +25,9 @@ user/operator-facing interactionの目的は、agentが何を考えたかを逐�
 - task completion report
 - userが実行する必要のある手順
 
-README / ADR / Issue / Pull Request / commit message / code comment / review comment等のpersistent artifactは `writing-discipline` を使用する。
+README / ADR / Issue / Pull Request / commit message / code comment / review comment等のpersistent artifactは [`writing-discipline`](https://github.com/rebuildup/writing-skills/blob/15b4c08/skills/writing-discipline/SKILL.md) を使用する。
 
-active interaction内で作った文面をpersistent artifactへ移す場合も、そのまま転記せず `writing-discipline` の Select -> Compose -> Reread を通す。
+active interaction内で作った文面をpersistent artifactへ移す場合も、そのまま転記せず [`writing-discipline`](https://github.com/rebuildup/writing-skills/blob/15b4c08/skills/writing-discipline/SKILL.md) の Select -> Compose -> Reread を通す。
 
 ## 2. Keep agent-owned work agent-owned
 
@@ -150,7 +150,7 @@ partial successではpassed stateとfailed stateの両方を隠さない。
 
 質問する前にproject evidenceと利用可能なtoolで解けるfactを調べる。
 
-`design-refinement` / `engineering-decisions` に従い、userへ戻すのは本当にuser-ownedなdecisionまたはexternal dependencyだけにする。
+[`design-refinement`](https://github.com/rebuildup/aude-skills/blob/main/skills/design-refinement/SKILL.md) / [`engineering-decisions`](https://github.com/rebuildup/aude-skills/blob/main/skills/engineering-decisions/SKILL.md) に従い、userへ戻すのは本当にuser-ownedなdecisionまたはexternal dependencyだけにする。
 
 blocking questionを出す場合:
 
@@ -218,4 +218,4 @@ active-work messageを送る前に確認する。
 
 This Skill is conceptually informed by [ayghri/i-have-adhd](https://github.com/ayghri/i-have-adhd), especially its work on actionability, bounded steps, progress visibility, tangent suppression, and matter-of-fact error reporting. The upstream project is MIT-licensed.
 
-The project-init policy intentionally does not adopt ADHD-specific framing, mandatory list caps, unconditional state repetition, forced time estimates, or blanket brevity rules.
+The aude-skills policy intentionally does not adopt ADHD-specific framing, mandatory list caps, unconditional state repetition, forced time estimates, or blanket brevity rules.
