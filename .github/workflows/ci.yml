@@ -46,6 +46,9 @@ jobs:
             console.log(`ae-a8n ${lock.version} ${lock.resolved} ${lock.integrity}`);
           ' | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Verify vendored skills match skills-lock.json
+        run: mise exec -- npm run check:skills
+
       # Tests and specs import ../dist, so build before type-checking them.
       - name: Build
         run: mise exec -- npm run build
@@ -64,13 +67,13 @@ jobs:
       - name: Smoke the CLI
         run: |
           mise exec -- npm run ae-test -- \
-            specs/plugin-render.spec.ts \
+            fixtures/plugin-render.spec.ts \
             --results-dir .ae-test-results \
             --projects-dir fixtures \
             --fake-host \
             --update-snapshots
           mise exec -- npm run ae-test -- \
-            specs/plugin-render.spec.ts \
+            fixtures/plugin-render.spec.ts \
             --results-dir .ae-test-results \
             --projects-dir fixtures \
             --fake-host
@@ -79,7 +82,7 @@ jobs:
       # tarball into an empty project and runs specs that import
       # @ido-bata/ae-test by name through the installed binary.
       - name: Check the package as a consumer gets it
-        run: mise exec -- node scripts/check-packed-package.js
+        run: mise exec -- node scripts/tarball-check.js
 
   # The release tooling's tests on native Windows, checked out as Git for
   # Windows does by default (core.autocrlf=true, so CRLF files): the publish
@@ -121,4 +124,4 @@ jobs:
         run: npm run build
 
       - name: Release tooling tests
-        run: npx vitest run test/publish-gate.test.ts test/readme.test.ts test/stage-publish.test.ts test/check-release.test.ts test/github-rulesets.test.ts test/sync-github-packages.test.ts
+        run: npx vitest run test/tooling/publish-gate.test.ts test/tooling/readme.test.ts test/tooling/stage-publish.test.ts test/tooling/check-release.test.ts test/tooling/github-rulesets.test.ts test/tooling/github-packages.test.ts

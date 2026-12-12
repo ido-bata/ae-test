@@ -33,17 +33,19 @@
   },
   "files": [
     "dist",
-    "examples/consumer",
-    "CHANGELOG.md"
+    "examples",
+    "docs/CHANGELOG.md",
+    "debug-routes.json"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src test --no-error-on-unmatched-pattern",
     "test": "npm run build && vitest run",
-    "check": "npm run build && npm run typecheck && npm run lint && npm test",
+    "check": "npm run check:skills && npm run build && npm run typecheck && npm run lint && npm test",
     "ae-test": "npm run build && node dist/cli.js",
-    "check:package": "node scripts/check-packed-package.js"
+    "check:package": "node scripts/tarball-check.js",
+    "check:skills": "node scripts/skills-lock.mjs"
   },
   "dependencies": {
     "@ido-bata/ae-a8n": "0.7.0",

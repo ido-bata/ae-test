@@ -27,7 +27,7 @@ Versions ship through a release branch, not directly off `main`:
 2. **Freeze.** When the ticket scope is done, the release branch head is
    frozen at a fixed SHA. From that point only release-blocking fixes land.
 3. **Candidate verification.** The complete applicable gate runs at the frozen
-   SHA: `npm run check`, `scripts/check-packed-package.js`, and — where the
+   SHA: `npm run check`, `scripts/tarball-check.js`, and — where the
    supported matrix in [api.md](api.md) has real-host evidence — the real
    After Effects E2E. Fake-host evidence is reported as fake-only; it never
    substitutes for a real-host claim.
@@ -47,7 +47,7 @@ documented there.
 The repository is public, so GitHub environments with required reviewers
 are technically available — but the publish decision deliberately stays in
 [`scripts/publish-gate.js`](../scripts/publish-gate.js), tested in
-`test/publish-gate.test.ts`, rather than in settings: a gate that lives in
+`test/tooling/publish-gate.test.ts`, rather than in settings: a gate that lives in
 the repository is reviewable, diffable, and identical on every run. Moving
 it to an environment is a separate reviewed change. The conditions:
 
@@ -70,7 +70,7 @@ release surface: a pre-release never goes to `latest` and a stable version
 goes nowhere else, `access` is public, provenance is off by decision (see
 below), a tag is exactly `v<version>`, and `AE_TEST_VERSION`
 equals the package version. Its rules are pinned by
-`test/check-release.test.ts`.
+`test/tooling/check-release.test.ts`.
 
 **What this does not protect against.** The gate runs inside the workflow.
 Someone with write access can edit the workflow on a branch and tag that; the
@@ -135,7 +135,7 @@ member with publish rights, 2FA on, npm 11.19.1 (`npm --version`).
    version; later alphas go to `next` only, so `latest` stays at
    `0.1.0-alpha.0` until a stable release moves it.
 6. Install it as a user would, in an empty directory, and run the fake-host
-   smoke from `scripts/check-packed-package.js` against the registry copy
+   smoke from `scripts/tarball-check.js` against the registry copy
    (or simply `npm i @ido-bata/ae-test@next && npx ae-test --help`).
 7. Tag the published commit and push the tag:
 
@@ -162,7 +162,7 @@ workflow too.
 
 Pinned and checked by [`scripts/stage-publish.js`](../scripts/stage-publish.js)
 (tested against a recording registry with the real npm CLI in
-`test/stage-publish.test.ts`):
+`test/tooling/stage-publish.test.ts`):
 
 - npm CLI `NPM_CLI_VERSION` (11.19.1), installed in both jobs and compared
   exactly. `npm stage` needs 11.15.0 or later.
@@ -178,7 +178,7 @@ Pinned and checked by [`scripts/stage-publish.js`](../scripts/stage-publish.js)
 Steps:
 
 1. A pull request to `main` that bumps `package.json` `version`, the exported
-   `AE_TEST_VERSION` constant, and `CHANGELOG.md`. That merge commit is the
+   `AE_TEST_VERSION` constant, and `docs/CHANGELOG.md`. That merge commit is the
    release commit.
 2. Trusted publisher, stage-only, with 2FA (npm ≥ 11.15.0):
 
@@ -234,7 +234,7 @@ is an additional mirror so the package appears on the repository's Packages
 tab; nothing installs from it by default.
 
 After a version is live on npmjs — i.e. after `npm stage approve` has made
-it installable — mirror it with the `sync-github-packages` workflow:
+it installable — mirror it with the `github-packages` workflow:
 
 ```bash
 gh workflow run publish.yml -f github_packages_version=<version>
@@ -244,10 +244,10 @@ or locally, with a token that has `write:packages` configured for
 `npm.pkg.github.com`:
 
 ```bash
-node scripts/sync-github-packages.js <version>
+node scripts/github-packages.js <version>
 ```
 
-`scripts/sync-github-packages.js` refuses a version that is not on npmjs,
+`scripts/github-packages.js` refuses a version that is not on npmjs,
 skips one already mirrored with matching `dist.integrity` (safe to re-run;
 a divergent copy fails instead of skipping), and publishes the exact
 `npm pack` tarball of the npmjs version, so both registries serve identical

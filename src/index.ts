@@ -30,28 +30,28 @@ export {
   expect,
   expectFrame,
   toMatchObject,
-} from "./expect.js";
-export { SnapshotStore } from "./snapshot.js";
-export type { SnapshotStoreOptions } from "./snapshot.js";
-export { PanelExpectation } from "./panel-expect.js";
-export { InputExpectation } from "./input-expect.js";
-export type { InputExpectationTarget } from "./input-expect.js";
-export { TimelineExpectation } from "./timeline-expect.js";
-export type { TimelineExpectationTarget } from "./timeline-expect.js";
+} from "./expectations/expect.js";
+export { SnapshotStore } from "./reporting/snapshot.js";
+export type { SnapshotStoreOptions } from "./reporting/snapshot.js";
+export { PanelExpectation } from "./expectations/panel-expect.js";
+export { InputExpectation } from "./expectations/input-expect.js";
+export type { InputExpectationTarget } from "./expectations/input-expect.js";
+export { TimelineExpectation } from "./expectations/timeline-expect.js";
+export type { TimelineExpectationTarget } from "./expectations/timeline-expect.js";
 export type {
   PanelCaptureProvenance,
   PanelExpectationOptions,
   PanelExpectationTarget,
-} from "./panel-expect.js";
-export { EvidenceContext, EvidenceError } from "./evidence.js";
-export { WorkspaceExpectation } from "./workspace-expect.js";
-export type { WorkspaceExpectationTarget } from "./workspace-expect.js";
-export type { EvidenceChannel } from "./evidence.js";
-export type { ImageComparisonOptions, ImageDifference } from "./image.js";
+} from "./expectations/panel-expect.js";
+export { EvidenceContext, EvidenceError } from "./reporting/evidence.js";
+export { WorkspaceExpectation } from "./expectations/workspace-expect.js";
+export type { WorkspaceExpectationTarget } from "./expectations/workspace-expect.js";
+export type { EvidenceChannel } from "./reporting/evidence.js";
+export type { ImageComparisonOptions, ImageDifference } from "./reporting/image.js";
 
 export {
   buildConformanceReport,
-  environmentBlockReason,
+  envBlockReason,
   evaluateCompatibility,
   hostProvenance,
   loadCapabilityCatalog,
@@ -60,10 +60,10 @@ export {
   CAPABILITY_CATALOG_SCHEMA,
   CONFORMANCE_RECORD_VERSION,
   CONFORMANCE_REPORT_SCHEMA,
-} from "./conformance.js";
+} from "./capability/conformance.js";
 export type {
   CapabilityCatalogIndex,
-  CompatibilityEnvironment,
+  CompatibilityEnv,
   CompatibilityVerdict,
   ConformanceArtifactHash,
   ConformanceBinaryHash,
@@ -79,7 +79,7 @@ export type {
   ConformanceRunOptions,
   ConformanceVerification,
   HostProvenance,
-} from "./conformance.js";
+} from "./capability/conformance.js";
 
 export {
   CONFIG_FILE_NAME,
@@ -103,9 +103,9 @@ export type {
   ContinuationDecision,
   ContinuationReasonCode,
   ContinuationVerdict,
-  EnvironmentDamageFacts,
-  EnvironmentDamageInput,
-  EnvironmentFault,
+  EnvDamageFacts,
+  EnvDamageInput,
+  EnvFault,
   SuiteCircuitBreaker,
 } from "./circuit-breaker.js";
 
@@ -128,9 +128,20 @@ export {
   formatFailure,
   formatSummary,
   exitCodeFor,
-} from "./report.js";
+} from "./reporting/report.js";
 
 export { FAKE_TRANSPORT_KIND, REAL_TRANSPORT_KIND } from "./types.js";
+
+export {
+  RouteAdmissionError,
+  RouteGate,
+  ROUTE_EXAMPLE_REAL_HOST,
+  ROUTE_RUNNER_FAKE_HOST,
+  ROUTE_RUNNER_REAL_HOST,
+} from "./admission/route-gate.js";
+export type { RouteResidual } from "./admission/route-gate.js";
+export { admitRoute, loadRouteRecord, parseRouteRecord } from "./admission/routes.js";
+export type { ExecutionRoute, RouteAdmission, RouteQualification, RouteRecord } from "./admission/routes.js";
 
 export type {
   Artifact,

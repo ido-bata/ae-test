@@ -1,6 +1,22 @@
 ---
 name: onboarding
 description: 新規参入者が会話履歴や個人環境に依存せずprojectを理解・起動・検証・開発開始・作業復旧できるdocumentationを初期化・更新する時に使用する。
+keywords:
+  - new teammate
+  - newcomer
+  - bootstrap
+  - startup
+  - repo
+  - repository
+  - runbook
+  - project setup
+  - getting started
+  - developer onboarding
+  - codebase overview
+  - how to run
+  - project documentation
+  - new developer
+  - setup guide
 ---
 
 # Onboarding
@@ -44,7 +60,7 @@ project規模に合わせて最小限に構成する。
 
 巨大な1 documentへ全て詰め込まない。入口から必要なdetailへprogressive disclosureできるようにする。
 
-documentationは作業contextの保存先ではなくreader-facing artifactとして扱う。新規作成・更新時は `writing-discipline` に従い、Select -> Compose -> Rereadで独立した文章へ整える。
+documentationは作業contextの保存先ではなくreader-facing artifactとして扱う。新規作成・更新時は [`writing-discipline`](https://github.com/rebuildup/writing-skills/blob/15b4c08/skills/writing-discipline/SKILL.md) に従い、Select -> Compose -> Rereadで独立した文章へ整える。
 
 ## 3. README minimum
 
@@ -59,7 +75,7 @@ READMEにはprojectに応じて最低限:
 - canonical validation entry point
 - internal docs index
 - contribution entry point
-- recovery entry point / `agent-recovery` Skillへの導線
+- recovery entry point / [`agent-recovery`](https://github.com/rebuildup/aude-skills/blob/main/skills/agent-recovery/SKILL.md) Skillへの導線
 
 を置く。
 
@@ -189,13 +205,13 @@ fresh agentが以前のchatを読めなくても、次を発見できるよう�
 - current Issue / PR / target release
 - immediate stack predecessor / pinned predecessor SHA when applicable
 - ticket branch / checkpointの見つけ方
-- `agent-recovery` Skill
+- [`agent-recovery`](https://github.com/rebuildup/aude-skills/blob/main/skills/agent-recovery/SKILL.md) Skill
 - current/next validation command
 - active child/subagentの確認方法
 - external side-effect journalの場所
 - recovery時にuserへ確認すべき条件
 
-PR欠落・state driftはdurable Issue/branch/baseから修復。Ready ticketはlanding・Issue close・safe cleanupまで行う。release PRはzero-diff例外以外で保持し、explicit authorizationなしにmergeしない。詳細は`github-delivery`・`agent-recovery`。
+PR欠落・state driftはdurable Issue/branch/baseから修復。Ready ticketはlanding・Issue close・safe cleanupまで行う。release PRはzero-diff例外以外で保持し、explicit authorizationなしにmergeしない。詳細は[`github-delivery`](https://github.com/rebuildup/aude-skills/blob/main/skills/github-delivery/SKILL.md)・[`agent-recovery`](https://github.com/rebuildup/aude-skills/blob/main/skills/agent-recovery/SKILL.md)。
 
 native session resumeの手順だけを書いてrecovery guideとしない。sessionが失われても復旧できるdurable pathを記載する。
 

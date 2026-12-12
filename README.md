@@ -56,7 +56,7 @@ Two different kinds of evidence. They are not interchangeable.
 
 | | What it shows | Where |
 | --- | --- | --- |
-| **Fake host** (automated) | The runner, fixtures, assertions, snapshots, reports, CLI exit codes and teardown rules, against an in-process model of After Effects. No After Effects involved. | CI on every pull request: the unit tests (including a type check of this README's examples against the built types), the CLI smoke, and `scripts/check-packed-package.js` (the packed tarball installed into an empty project, run through the installed `ae-test`) |
+| **Fake host** (automated) | The runner, fixtures, assertions, snapshots, reports, CLI exit codes and teardown rules, against an in-process model of After Effects. No After Effects involved. | CI on every pull request: the unit tests (including a type check of this README's examples against the built types), the CLI smoke, and `scripts/tarball-check.js` (the packed tarball installed into an empty project, run through the installed `ae-test`) |
 | **macOS, real After Effects** (manual) | The same CLI, without `--fake-host`, driving After Effects 2026 (26.5x89, Japanese UI) on macOS 27 / arm64: a real `.aep`, a built-in effect by match name, parameter write/read, a PNG render, snapshot comparison, teardown | Run by hand on one Mac; not part of CI. Latest recorded run: the 1.0.0 release candidate as a packed consumer with `@ido-bata/ae-a8n@0.2.0` from npm — snapshot record + compare, 1/1 passed, `quit=true`, no After Effects left running ([docs/verification.md](docs/verification.md) records the exact SHAs and tarball shasums) |
 | **Windows** | Nothing. ae-test does not run there today: ae-a8n cannot establish that it started After Effects on Windows, and ae-test refuses any session it does not own | — |
 
@@ -80,7 +80,7 @@ and Access Network** on, and **After Effects not running** when the suite
 starts.
 
 A copyable starting project — config, one fake-host spec, a real-host
-variant guide — is in [`examples/consumer/`](examples/consumer/README.md).
+variant guide — is in [`examples/`](examples/README.md).
 
 ## Writing tests
 
@@ -145,7 +145,7 @@ not be evaluated. `--plugin-binary <path>` and `--sdk-binary <path>`
 the consumer's same-bytes check, and `summary.matrix` groups the records by
 observed OS × AE version.
 
-**Real-host conformance suite.** `conformance/real-host/` is a spec set that
+**Real-host conformance suite.** `scripts/conformance/` is a spec set that
 is deliberately not matched by the default `*.spec.*` discovery — it exists
 to produce `real-host-verified` conformance evidence on a machine with
 After Effects installed, not to run in CI:
@@ -153,7 +153,7 @@ After Effects installed, not to run in CI:
 ```sh
 npm ci
 npm run build
-node dist/cli.js --config conformance/real-host/ae-test.config.json \
+node dist/cli.js --config scripts/conformance/ae-test.config.json \
   --install-dir "/Applications/Adobe After Effects 2026" \
   --conformance --capability-catalog "<path to ae-devtools catalog.json>" \
   --source-sha "$(git rev-parse HEAD)"
@@ -167,7 +167,7 @@ It exercises the scripting domain of ae-a8n's built-in dispatch table —
 project/comp/layer reads, writes on a disposable untitled project, an effect
 parameter round-trip, and renders whose pixels respond to the parameter —
 through the same public API a consumer uses. The render baseline is
-committed under `__snapshots__/conformance/real-host/` (environment-scoped);
+committed under `__snapshots__/conformance/` (environment-scoped);
 a plain run compares against it. `--update-snapshots` is only for
 deliberately recording or replacing that baseline — never as the routine
 verification step. Every
@@ -175,8 +175,8 @@ test still pays one AE launch, so the suite is four launches, not a smoke
 test. SDK/native-plugin capabilities stay upstream-owned (ae-devtools) and
 are not claimed here.
 
-The suite lives in this repository only: `conformance/` is not part of the
-npm package (`files` ships `dist`, `examples/consumer` and `CHANGELOG.md`),
+The suite lives in this repository only: `scripts/conformance/` is not part of the
+npm package (`files` ships `dist`, `examples` and `docs/CHANGELOG.md`),
 so it does not exist under `node_modules/@ido-bata/ae-test/` in a consumer
 install. It produces ae-test/ae-devtools conformance evidence; it is not a
 template for consumer capability claims — consumers write their own specs
@@ -209,7 +209,7 @@ extension module and compiled ahead of time by `ae-a8n`, then reached through
 
 ```bash
 ae-a8n extension build --extension ./host-extension.ts --out ./.ae-a8n/host.generated.js
-ae-test specs/plugin-render.spec.ts --host-script ./.ae-a8n/host.generated.js
+ae-test fixtures/plugin-render.spec.ts --host-script ./.ae-a8n/host.generated.js
 ```
 
 The script is forwarded to `AfterEffects.launch` unchanged; ae-test never
@@ -232,8 +232,8 @@ account is `ae-a8n setup`'s job, not this package's.
 
 **Snapshots** compare the SHA-256 of the rendered PNG bytes by default:
 exact, no tolerance. `--update-snapshots` writes baselines to
-`<baseline-dir>/<environment>/<test id>--<name>.sha256` plus the baseline PNG
-as `<test id>--<name>.png`. `--baseline-dir` defaults to `./__snapshots__` at
+`<baseline-dir>/<env-key>/<test id>_<name>.sha256` plus the baseline PNG
+as `<test id>_<name>.png`. `--baseline-dir` defaults to `./__snapshots__` at
 the project root — a directory meant to be **committed**, unlike the results
 directory — so a clean checkout or a CI workspace finds the same baselines.
 A normal run never writes there; only `--update-snapshots` does, and only for
@@ -251,7 +251,7 @@ cross-machine contract.
 Baselines recorded before 0.2.0-beta lived at
 `<results-dir>/__snapshots__/`. They are still read as a fallback, but
 nothing is written there any more; re-run once with `--update-snapshots` (or
-move the files into the matching `<baseline-dir>/<environment>/`) to migrate.
+move the files into the matching `<baseline-dir>/<env-key>/`) to migrate.
 Test ids are derived from the spec's path, so moving a spec renames its
 baselines.
 
@@ -293,7 +293,7 @@ still leaves the image copies and the JSON record saying why.
 Project files live in `fixtures/` (or `--projects-dir`). A real run needs a
 real `.aep` saved by After Effects. The `fixtures/fixture.aep` in this
 repository is a placeholder for the fake host — see
-[fixtures/README.md](fixtures/README.md) — and `specs/plugin-render.spec.ts`
+[fixtures/README.md](fixtures/README.md) — and `fixtures/plugin-render.spec.ts`
 uses an effect that exists only in the fake host. Run against a real After
 Effects unchanged, that spec fails (it is not a real-host spec), which is
 the intended outcome.
@@ -336,7 +336,7 @@ is given or the config says `"host": "fake"`; it comes from
 <file>`) carries the options you would otherwise repeat: `specs` (glob
 patterns), `projectsDir`, `resultsDir`, `baselineDir`, `timeoutMs`, `grep`,
 `capabilities`, `host` (`"real"` | `"fake"`), `hostScript`, `installDir` and
-`hostEnvironment`. Precedence is per option: **CLI flag > config > default**.
+`hostEnv`. Precedence is per option: **CLI flag > config > default**.
 Paths inside the config resolve against the config file's own directory, so
 `--config path/to/project/ae-test.config.json` works from anywhere. Unknown
 keys and wrong types are setup errors (exit 2), not warnings.
@@ -376,14 +376,14 @@ type, for tools that resolve a project the way the CLI does.
 ```
 
 Snapshot baselines are not here — they live in `--baseline-dir`
-(`./__snapshots__/<environment>/` by default), a tree meant to be committed:
+(`./__snapshots__/<env-key>/` by default), a tree meant to be committed:
 
 ```text
 __snapshots__/
   fake-in-process/                  in-process fake host baselines
   script-invocation-darwin-arm64-ae-<version>-<build>/   real-host baselines
-    <test id>--<name>.sha256        rendered bytes' digest
-    <test id>--<name>.png           the baseline image for pixel comparison
+    <test id>_<name>.sha256         rendered bytes' digest
+    <test id>_<name>.png            the baseline image for pixel comparison
 ```
 
 A failure in the console names the last After Effects operations before it,
@@ -397,8 +397,8 @@ as an artifact.
 npm ci
 npm run build          # specs and tests import ../dist
 npm run check          # typecheck, lint, tests
-npm run ae-test -- specs/plugin-render.spec.ts --fake-host   # baselines are committed under __snapshots__/
-node scripts/check-packed-package.js
+npm run ae-test -- fixtures/plugin-render.spec.ts --fake-host   # baselines are committed under __snapshots__/
+node scripts/tarball-check.js
 ```
 
 `@ido-bata/ae-a8n` is pinned to one exact npm version

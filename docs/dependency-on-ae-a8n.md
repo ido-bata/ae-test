@@ -17,13 +17,13 @@ From npm, as one exact published version:
   `contents: read` only: no `id-token: write`, no secret, no second
   repository.
 
-`test/dependency.test.ts` fails on a range, a `file:` link, a git URL, a
+`test/tooling/dependency.test.ts` fails on a range, a `file:` link, a git URL, a
 lockfile entry that does not match the version, or a leftover sibling
 checkout entry.
 
 ## Capability integration
 
-The exact npm pin is not a guarantee that every exported GUI operation is enabled or verified. [Consumer integration tasks](specs/consumer-integration/tasks.md) define per-capability contract and real-host gates; do not make unrelated GUI acceptance a prerequisite for runner recovery.
+The exact npm pin is not a guarantee that every exported GUI operation is enabled or verified. [Consumer integration tasks](consumer-capability-gates.md) define per-capability contract and real-host gates; do not make unrelated GUI acceptance a prerequisite for runner recovery.
 
 ## Bumping
 
@@ -74,7 +74,7 @@ ended.
   pin could not prove After Effects ownership on AE 26.5/27.0 — ae-test #52.
 - `0.1.0-alpha.2` was the first published version with the static
   host extension API (`hostScript`, `extensionMethods()`, `call()`) and the
-  macOS/Windows isolated CLI. `test/extension.test.ts` ran for the first time
+  macOS/Windows isolated CLI. `test/execution/extension.test.ts` ran for the first time
   against a published version with this pin; before it, the same cases were
   run against the packed, unpublished candidate in a throwaway consumer
   project. It also carries `A8N_VERSION` and the typed `HostOwnership.code`.

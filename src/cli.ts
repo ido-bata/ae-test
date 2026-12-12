@@ -22,7 +22,7 @@ import {
   loadConfigFile,
   type AeTestConfig,
 } from "./config.js";
-import { exitCodeFor, formatRun } from "./report.js";
+import { exitCodeFor, formatRun } from "./reporting/report.js";
 import { run, type RunOptions } from "./runner.js";
 
 const USAGE = `ae-test [files...|--spec <glob>...] [options]
@@ -374,9 +374,9 @@ async function main(): Promise<number> {
     ...(options.updateSnapshots === undefined ? {} : { updateSnapshots: options.updateSnapshots }),
     ...(hostScript === undefined ? {} : { hostScript }),
     ...(installDir === undefined ? {} : { installDir }),
-    ...(config.hostEnvironment === undefined
+    ...(config.hostEnv === undefined
       ? {}
-      : { hostEnvironment: config.hostEnvironment }),
+      : { hostEnv: config.hostEnv }),
     ...(config.circuitBreaker === undefined
       ? {}
       : { circuitBreaker: config.circuitBreaker }),

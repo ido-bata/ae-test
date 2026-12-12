@@ -10,8 +10,8 @@ consumer が import してよいのは `package.json` の `exports` が指す
 `dist/index.js` / `dist/index.d.ts` のみ。CLI は `bin.ae-test`（`dist/cli.js`）。
 `dist/` 内の他のファイル、`src/`、内部 module は契約対象外。
 
-機械的な固定: `test/api-surface.test.ts` が runtime export 名（値）の完全一致を
-検査し、`scripts/check-packed-package.js` が packed tarball 上で公開する全ての
+機械的な固定: `test/tooling/api-surface.test.ts` が runtime export 名（値）の完全一致を
+検査し、`scripts/tarball-check.js` が packed tarball 上で公開する全ての
 値・型名を import する `types-check.ts` を `tsc --strict` で compile する。
 export の追加は minor、削除・改名・意味変更は breaking。型のみの export も
 契約対象であり、packed consumer の compile が後方互換を検査する。
@@ -54,7 +54,7 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 | `circuitBreakerLimitsFromConfig(config)` | `AeTestConfig.circuitBreaker` を既定値へ merge |
 | `defaultFactsForFault(fault)` | fault 分類ごとの保守的な初期 facts（証拠ではない） |
 | `DEFAULT_CIRCUIT_BREAKER_LIMITS` | 上限・予算の既定値定数 |
-| 型 `EnvironmentFault` / `EnvironmentDamageFacts` / `EnvironmentDamageInput` / `ContinuationDecision` / `ContinuationVerdict` / `ContinuationReasonCode` / `BudgetSnapshot` / `SuiteCircuitBreaker` / `CircuitBreakerLimits` / `AeTestCircuitBreakerConfig` | 判定モデルの契約型。判定表と既定値の根拠は `docs/circuit-breaker.md` |
+| 型 `EnvFault` / `EnvDamageFacts` / `EnvDamageInput` / `ContinuationDecision` / `ContinuationVerdict` / `ContinuationReasonCode` / `BudgetSnapshot` / `SuiteCircuitBreaker` / `CircuitBreakerLimits` / `AeTestCircuitBreakerConfig` | 判定モデルの契約型。判定表と既定値の根拠は `docs/circuit-breaker.md` |
 
 ### 設定・discovery
 
@@ -66,7 +66,7 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 ### Conformance
 
 `buildConformanceReport` / `writeConformanceReport` / `evaluateCompatibility` /
-`environmentBlockReason` / `hostProvenance` / `loadCapabilityCatalog` と
+`envBlockReason` / `hostProvenance` / `loadCapabilityCatalog` と
 `Conformance*` / `Compatibility*` / `HostProvenance` 型、schema 定数
 `CONFORMANCE_REPORT_SCHEMA` / `CONFORMANCE_RECORD_VERSION` /
 `CAPABILITY_CATALOG_SCHEMA`、`ConformanceError`。
@@ -79,7 +79,7 @@ breaking change として扱う。
 | 対象 | 形式 |
 | --- | --- |
 | `ae-test.config.json` | `AeTestConfig` の JSON。未知 key・型不一致は exit 2 |
-| baseline tree | `<baselineDir>/<environment>/<test id>--<name>.{sha256,png}`。GUI capture（`expectPanel().toMatchSnapshot`）は同じ environment key の下の `gui/` サブディレクトリに分離され、render baseline と混同しない。environment key は transport kind +（fake 以外の transport では）OS/arch、さらに host が version を報告した時だけ AE version/build を含み、`[^a-zA-Z0-9._-]` は `-` に潰される。旧 `<resultsDir>/__snapshots__/` は read-only fallback |
+| baseline tree | `<baselineDir>/<env-key>/<test id>_<name>.{sha256,png}`。GUI capture（`expectPanel().toMatchSnapshot`）は同じ environment key の下の `gui/` サブディレクトリに分離され、render baseline と混同しない。env-key は transport kind +（fake 以外の transport では）OS/arch、さらに host が version を報告した時だけ AE version/build を含み、`[^a-zA-Z0-9._-]` は `-` に潰される。baseline の basename は test id と snapshot name を `_` で連結したもので、`-` を含まない。旧 `<resultsDir>/__snapshots__/` は read-only fallback |
 | `report.json` | `ae-test.report/v1`。`RunSummary` の JSON serialization。run 中は各 result ごとに `partial: true` 付きで逐次更新され、最終 write で `partial` が外れる。crash 時に残るのは最後の partial snapshot。`circuitBreaker` に suite circuit breaker の最終 budget snapshot、環境破損を起こした/停止させた result に `continuation`（判定 decision）を持つ（#149/#150、`docs/circuit-breaker.md`） |
 | `conformance.json` | `ae-test.conformance/v1`（`--conformance` 時のみ） |
 | `<test id>/diffs/*.diff.json` | `ae-test.image-diff/v1`。失敗した画像比較の診断 |

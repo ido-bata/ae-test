@@ -38,7 +38,7 @@ export type AeTestHost = "real" | "fake";
  * this is only the configuration boundary.
  */
 export type AeTestCircuitBreakerConfig = {
-  readonly maxConsecutiveEnvironmentDamage?: number;
+  readonly maxConsecutiveEnvDamage?: number;
   readonly maxTotalRecoveries?: number;
   readonly totalRecoveryTimeBudgetMs?: number;
   readonly minRemainingDeadlineMs?: number;
@@ -60,7 +60,7 @@ export type AeTestConfig = {
   readonly host?: AeTestHost;
   readonly hostScript?: string;
   readonly installDir?: string;
-  readonly hostEnvironment?: Readonly<Record<string, string>>;
+  readonly hostEnv?: Readonly<Record<string, string>>;
   readonly circuitBreaker?: AeTestCircuitBreakerConfig;
 };
 
@@ -120,7 +120,7 @@ const KNOWN_KEYS = new Set([
   "host",
   "hostScript",
   "installDir",
-  "hostEnvironment",
+  "hostEnv",
   "circuitBreaker",
 ]);
 
@@ -172,21 +172,21 @@ function validateConfig(raw: unknown, path: string): AeTestConfig {
     config.host = record.host;
   }
 
-  if (record.hostEnvironment !== undefined) {
-    const env = record.hostEnvironment;
+  if (record.hostEnv !== undefined) {
+    const env = record.hostEnv;
     if (typeof env !== "object" || env === null || Array.isArray(env)) {
-      throw new ConfigError(`config ${path}: "hostEnvironment" must be an object of strings`);
+      throw new ConfigError(`config ${path}: "hostEnv" must be an object of strings`);
     }
     const out: Record<string, string> = {};
     for (const [key, value] of Object.entries(env as Record<string, unknown>)) {
       if (typeof value !== "string") {
         throw new ConfigError(
-          `config ${path}: "hostEnvironment.${key}" must be a string, received ${typeof value}`,
+          `config ${path}: "hostEnv.${key}" must be a string, received ${typeof value}`,
         );
       }
       out[key] = value;
     }
-    config.hostEnvironment = out;
+    config.hostEnv = out;
   }
 
   if (record.circuitBreaker !== undefined) {
@@ -199,7 +199,7 @@ function validateConfig(raw: unknown, path: string): AeTestConfig {
 }
 
 const CIRCUIT_BREAKER_KEYS = new Set([
-  "maxConsecutiveEnvironmentDamage",
+  "maxConsecutiveEnvDamage",
   "maxTotalRecoveries",
   "totalRecoveryTimeBudgetMs",
   "minRemainingDeadlineMs",
