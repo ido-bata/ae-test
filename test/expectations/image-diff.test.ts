@@ -17,7 +17,7 @@ import { encodePng, FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
 import { PNG } from "pngjs";
 
 import { clearRegistry, run } from "../../dist/index.js";
-import { ImageComparisonError, writeImageDiffArtifacts } from "../../dist/image.js";
+import { ImageComparisonError, writeImageDiffArtifacts } from "../../dist/reporting/image.js";
 import type { ImageDifference, RunOptions } from "../../dist/index.js";
 
 let dir: string;
