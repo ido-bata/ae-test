@@ -16,11 +16,25 @@ with a `RouteAdmissionError`. The refusal is reported in `report.json` as
 `failure.admission` (route + reason), distinct from a test failure and
 from a skip: nothing was launched.
 
-After `session.close()`, the fixture records the closure residual on the
-run's gate: `quit: true` → `zero`, `quit: false` → `present`, a thrown
-close → `unknown`. `present`/`unknown` quarantines the gate — every later
-session in the run is refused until `RouteGate.reconcile()` is called by
-an operator. There is no automatic un-quarantine.
+After `session.close()`, the fixture classifies the closure residual on
+the run's gate via `RouteGate.closureResidual`:
+
+- `quit: false` → `present` (the host reports it was not quit);
+- close threw → `unknown`;
+- `quit: true` on a route that owns no OS process (`runner-fake-host`)
+  → `not-applicable` — there is no population to verify;
+- `quit: true` on a route that launched a real host → `unknown`, **not**
+  `zero`. `quit` is the session's own report; ae-test has no independent
+  owned-membership/port/window/lease check, so self-report alone cannot
+  prove the owned population is gone. `zero` is reserved for closure
+  proven by an independent verifier (e.g. a watchdog verdict from the
+  ae-a8n execution boundary).
+
+`present`/`unknown` quarantines the gate — every later session in the
+run is refused. Re-admission takes `RouteGate.reconcile(evidence)`,
+which refuses an empty assertion and records the closure evidence it
+was conditioned on (`reconcileEvidence`). There is no automatic
+un-quarantine.
 
 ## Entry-point inventory
 
@@ -42,15 +56,19 @@ route record; this record governs which ae-test entry points may ask
 
 The hard-timeout contract requires, before qualification:
 
-1. a deadline enforcer **independent of the ae-test process** — the
-   current budgets die with the runner, so runner death leaves a launched
-   AE without an external deadline;
+1. a deadline enforcer **independent of the ae-test process** — ae-a8n
+   now ships one (`src/admission/watchdog.ts` + `scripts/deadline-watchdog.mjs`,
+   PR ido-bata/ae-a8n#645) but it is not yet wired into the launch path
+   this route consumes, so a launched AE is still only covered by
+   ae-a8n session ownership evidence, not an external deadline;
 2. **non-escape containment** for AE descendants — process groups do not
    contain `setsid`/launchd/XPC-detached helpers, and ae-a8n does not yet
    provide Job Object / cgroup v2 / qualified isolated execution;
-3. **fault fixtures** for detached-helper escape and controller death,
-   not only timeout/cancel (timeout/cancel/quarantine fixtures exist in
-   `test/execution/routes.test.ts` and `test/execution/cleanup.test.ts`).
+3. **fault fixtures** for detached-helper escape and controller death —
+   the enforcer-side fixtures now exist in ae-a8n
+   (`test/admission/watchdog.test.ts`); ae-test still owes its own
+   runner-death / hang / modal / post-recovery re-entry fixtures
+   (timeout and cleanup are already recorded separately).
 
 Until those exist the real-host route reports an admission failure
 instead of launching. Past real-host evidence under `docs/evidence/` is

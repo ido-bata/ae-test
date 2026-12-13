@@ -213,6 +213,12 @@ describe("snapshot baselines", () => {
     expect(other.results[0]?.status).toBe("failed");
     expect(other.results[0]?.failure?.message).toContain("no snapshot baseline");
 
+    // The session's `quit: true` is self-report only — an unrecognized
+    // transport kind is not known to own no OS process, so the gate
+    // records the closure as unverifiable and quarantines. The operator
+    // reconciles with the closure evidence before the next run.
+    otherGate.reconcile("test transport delegates to the in-process fake; no OS process exists");
+
     // And updating under the other kind writes its own namespace.
     clearRegistry();
     const updated = await run(
