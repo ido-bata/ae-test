@@ -23,6 +23,16 @@ export const ROUTE_EXAMPLE_REAL_HOST = "example-real-host-consumer";
 
 export type RouteResidual = "zero" | "present" | "unknown" | "not-applicable";
 
+/**
+ * Routes that own no OS process: closure has no population to verify.
+ * Every other admitted route launches a real host, where `quit: true`
+ * is the session's own report — not an independent membership/port/
+ * window/lease check — and therefore cannot be recorded as "zero".
+ */
+const OS_PROCESS_FREE_ROUTES: ReadonlySet<string> = new Set([
+  ROUTE_RUNNER_FAKE_HOST,
+]);
+
 export class RouteAdmissionError extends Error {
   readonly routeId: string;
   readonly reason: string;
@@ -39,6 +49,7 @@ export class RouteGate {
   readonly #record: RouteRecord;
   readonly #platform: NodeJS.Platform;
   #quarantineReason: string | undefined;
+  #reconcileEvidence: string | undefined;
 
   constructor(record: RouteRecord, platform: NodeJS.Platform = process.platform) {
     this.#record = record;
@@ -78,6 +89,29 @@ export class RouteGate {
   }
 
   /**
+   * Classifies a session-close report into the closure residual the gate
+   * records. `quit` is the session's own report:
+   *
+   * - `false` — the host reports it was not quit: "present".
+   * - `true` on a route that owns no OS process — nothing exists to
+   *   verify: "not-applicable".
+   * - `true` on a route that launched a real host — self-report only.
+   *   Without an independent owned-membership/port/window/lease check
+   *   this cannot be "zero"; it is "unknown" and quarantines the run
+   *   until an operator reconciles with actual closure evidence.
+   * - `undefined` (close threw) — "unknown".
+   */
+  closureResidual(routeId: string, quit: boolean | undefined): RouteResidual {
+    if (quit === false) {
+      return "present";
+    }
+    if (quit !== true) {
+      return "unknown";
+    }
+    return OS_PROCESS_FREE_ROUTES.has(routeId) ? "not-applicable" : "unknown";
+  }
+
+  /**
    * Records the post-launch closure outcome for `routeId`. "present" and
    * "unknown" residuals quarantine the gate; "zero" and "not-applicable"
    * do not.
@@ -90,8 +124,23 @@ export class RouteGate {
     }
   }
 
-  /** Operator reconciliation after the residual population is resolved. */
-  reconcile(): void {
+  /** The closure evidence the last reconcile was conditioned on, if any. */
+  get reconcileEvidence(): string | undefined {
+    return this.#reconcileEvidence;
+  }
+
+  /**
+   * Operator reconciliation after the residual population is resolved.
+   * `evidence` must state the actual closure proof — an independent
+   * owned-membership/port/window/lease check, a watchdog verdict, or
+   * equivalent — not merely that someone looked. A reconcile without
+   * evidence is refused: quarantine never lifts silently.
+   */
+  reconcile(evidence: string): void {
+    if (evidence.trim() === "") {
+      throw new Error("reconcile requires closure evidence, not a bare assertion");
+    }
+    this.#reconcileEvidence = evidence;
     this.#quarantineReason = undefined;
   }
 }

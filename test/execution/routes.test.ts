@@ -136,7 +136,7 @@ describe("RouteGate quarantine", () => {
     gate.admit(ROUTE_RUNNER_FAKE_HOST);
     gate.recordClosure(ROUTE_RUNNER_FAKE_HOST, "present");
     expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).toThrow(/quarantined/);
-    gate.reconcile();
+    gate.reconcile("operator verified no leftover AE process and port");
     expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).not.toThrow();
   });
 
@@ -144,6 +144,30 @@ describe("RouteGate quarantine", () => {
     const gate = new RouteGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
     gate.recordClosure(ROUTE_RUNNER_FAKE_HOST, "zero");
     expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).not.toThrow();
+  });
+
+  it("classifies session self-report honestly: no OS population vs unverified real host", () => {
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
+    // The fake host owns no OS process: nothing exists to verify.
+    expect(gate.closureResidual(ROUTE_RUNNER_FAKE_HOST, true)).toBe("not-applicable");
+    expect(gate.closureResidual(ROUTE_RUNNER_FAKE_HOST, false)).toBe("present");
+    expect(gate.closureResidual(ROUTE_RUNNER_FAKE_HOST, undefined)).toBe("unknown");
+    // A real host's `quit: true` is the session's own report — without an
+    // independent membership/port/window/lease check it is not "zero".
+    expect(gate.closureResidual(ROUTE_RUNNER_REAL_HOST, true)).toBe("unknown");
+    expect(gate.closureResidual(ROUTE_RUNNER_REAL_HOST, false)).toBe("present");
+    expect(gate.closureResidual(ROUTE_RUNNER_REAL_HOST, undefined)).toBe("unknown");
+  });
+
+  it("reconcile requires closure evidence and records what it was conditioned on", () => {
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
+    gate.recordClosure(ROUTE_RUNNER_FAKE_HOST, "present");
+    expect(() => gate.reconcile("")).toThrow(/evidence/);
+    expect(() => gate.reconcile("   ")).toThrow(/evidence/);
+    expect(gate.quarantined).toBeDefined();
+    gate.reconcile("watchdog verdict completed, residual zero, pid absent");
+    expect(gate.quarantined).toBeUndefined();
+    expect(gate.reconcileEvidence).toContain("watchdog verdict");
   });
 });
 
@@ -214,6 +238,6 @@ describe("run() admission", () => {
     );
     expect(second.results[0]?.failure?.name).toBe("RouteAdmissionError");
     expect(second.results[0]?.failure?.admission?.reason).toContain("quarantined");
-    gate.reconcile();
+    gate.reconcile("operator verified no leftover AE process and port");
   });
 });

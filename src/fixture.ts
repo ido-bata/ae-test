@@ -278,10 +278,13 @@ export class TestFixture {
     if (session === undefined) {
       return undefined;
     }
-    let residual: "zero" | "present" | "unknown" = "unknown";
+    let residual: "zero" | "present" | "unknown" | "not-applicable" = "unknown";
     try {
       const result = await session.close({ unsavedChanges: "discard" });
-      residual = result.quit ? "zero" : "present";
+      // `quit: true` is the session's own report. Only the gate knows
+      // whether this route owns an OS process whose closure still needs
+      // independent verification — see RouteGate.closureResidual.
+      residual = this.#routeGate.closureResidual(this.#routeId, result.quit);
       if (!result.quit) {
         return {
           status: "failed",
