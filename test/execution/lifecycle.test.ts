@@ -8,9 +8,11 @@
  * disk) are exactly the ones a real After Effects hang would exercise.
  */
 
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
@@ -582,4 +584,134 @@ test("second", async ({ ae }) => { await ae.version(); });
     expect(final.partial).toBeUndefined();
     expect(final.results).toHaveLength(2);
   });
+});
+
+
+const POSIX = process.platform !== "win32";
+const CLI = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "dist",
+  "cli.js",
+);
+
+/**
+ * Runner death as a real process (issue #173): the built CLI runs against
+ * the fake host while the test signals it. SIGTERM must take the bounded
+ * interrupt path and finalize report.json; SIGKILL must leave the last
+ * persisted snapshot marked `partial` with no fabricated result for the
+ * in-flight test. No After Effects is involved.
+ */
+(POSIX ? describe : describe.skip)("runner death (real process)", () => {
+  const children: ChildProcess[] = [];
+
+  afterEach(() => {
+    for (const child of children.splice(0)) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+  });
+
+  function deathSpec(): string {
+    return writeSpec(
+      "death.spec.ts",
+      `
+test("quick", async ({ ae }) => { await ae.version(); expect(1).toBe(1); });
+test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => setTimeout(r, 15000)); });
+`,
+    );
+  }
+
+  function spawnCli(spec: string): ChildProcess {
+    const child = spawn(
+      process.execPath,
+      [
+        CLI,
+        "--fake-host",
+        "--results-dir",
+        resultsDir,
+        "--projects-dir",
+        projectDir,
+        "--timeout",
+        "30000",
+        spec,
+      ],
+      { stdio: "ignore" },
+    );
+    children.push(child);
+    return child;
+  }
+
+  async function waitForResults(count: number): Promise<void> {
+    const path = join(resultsDir, "report.json");
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      if (existsSync(path)) {
+        try {
+          const report = JSON.parse(readFileSync(path, "utf8")) as {
+            results?: unknown[];
+          };
+          if ((report.results?.length ?? 0) >= count) {
+            return;
+          }
+        } catch {
+          // partial write; retry
+        }
+      }
+      if (Date.now() > deadline) {
+        throw new Error("waitForResults timed out");
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+    }
+  }
+
+  it("SIGTERM takes the bounded interrupt path and finalizes report.json", async () => {
+    const child = spawnCli(deathSpec());
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolvePromise) => child.once("exit", (code, signal) => resolvePromise({ code, signal })),
+    );
+    // The first result is persisted while "slow" is in flight.
+    await waitForResults(1);
+    child.kill("SIGTERM");
+
+    const { code, signal } = await exited;
+    expect(signal).toBeNull();
+    expect(code).toBe(130);
+
+    const report = readReport() as RunSummary & { results: { title?: string; status?: string }[] };
+    // The final write dropped `partial`: this report claims a finished run.
+    expect(report.partial).toBeUndefined();
+    const byTitle = new Map(report.results.map((r) => [r.title, r.status]));
+    expect(byTitle.get("quick")).toBe("passed");
+    // The in-flight test is interrupted, never silently passed.
+    expect(byTitle.get("slow")).not.toBe("passed");
+    expect(["interrupted", "timed-out", "blocked", "failed"]).toContain(
+      byTitle.get("slow"),
+    );
+  }, 40_000);
+
+  it("SIGKILL leaves a partial report with the evidence collected so far", async () => {
+    const child = spawnCli(deathSpec());
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolvePromise) => child.once("exit", (code, signal) => resolvePromise({ code, signal })),
+    );
+    await waitForResults(1);
+    child.kill("SIGKILL");
+
+    const { signal } = await exited;
+    expect(signal).toBe("SIGKILL");
+
+    const report = readReport() as RunSummary & { results: { title?: string; status?: string }[] };
+    // The last persisted snapshot is explicitly partial — it must never
+    // be mistaken for a completed run.
+    expect(report.partial).toBe(true);
+    expect(report.results.find((r) => r.title === "quick")?.status).toBe("passed");
+    // The in-flight test has no result at all: absence is the honest
+    // record, not a fabricated pass or failure.
+    expect(report.results.find((r) => r.title === "slow")).toBeUndefined();
+  }, 40_000);
 });
