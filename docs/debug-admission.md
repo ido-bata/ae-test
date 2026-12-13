@@ -16,6 +16,17 @@ with a `RouteAdmissionError`. The refusal is reported in `report.json` as
 `failure.admission` (route + reason), distinct from a test failure and
 from a skip: nothing was launched.
 
+Every `qualified` route must also carry the structured `hardTimeout`
+contract in `debug-routes.json`: `osProcess` states whether the route
+spawns an OS process, and an OS-process route must additionally declare
+`independentDeadline` and `nonEscapeContainment` as `true`. `admitRoute`
+refuses a qualified route missing the declaration, or an OS-process route
+missing either requirement — a qualification claim cannot be slipped in
+without explicitly asserting both halves of the hard-timeout contract.
+The shipped record uses this to state the real-host gap in machine-readable
+form: `runner-real-host` and `example-real-host-consumer` declare
+`osProcess: true` with both requirements `false`.
+
 After `session.close()`, the fixture classifies the closure residual on
 the run's gate via `RouteGate.closureResidual`:
 

@@ -188,6 +188,11 @@ describe("snapshot baselines", () => {
           ownership: "test",
           evidence: "test",
           qualification: "qualified",
+          hardTimeout: {
+            osProcess: false,
+            independentDeadline: false,
+            nonEscapeContainment: false,
+          },
         },
         {
           id: "transport:other-transport",
@@ -198,6 +203,11 @@ describe("snapshot baselines", () => {
           ownership: "test",
           evidence: "test",
           qualification: "qualified",
+          hardTimeout: {
+            osProcess: false,
+            independentDeadline: false,
+            nonEscapeContainment: false,
+          },
         },
       ] satisfies RouteRecord["routes"],
     });

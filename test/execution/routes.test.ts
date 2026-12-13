@@ -16,6 +16,7 @@ import type { HostTransport } from "@ido-bata/ae-a8n";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
+  admitRoute,
   clearRegistry,
   loadRouteRecord,
   parseRouteRecord,
@@ -87,7 +88,15 @@ function route(
     ownership: "test",
     evidence: "test",
     qualification,
-    ...(qualification === "qualified" ? {} : { blockedReason: "fixture" }),
+    ...(qualification === "qualified"
+      ? {
+          hardTimeout: {
+            osProcess: false,
+            independentDeadline: false,
+            nonEscapeContainment: false,
+          },
+        }
+      : { blockedReason: "fixture" }),
   };
 }
 
@@ -100,6 +109,11 @@ describe("parseRouteRecord", () => {
     expect(() => parseRouteRecord("not json")).toThrow();
     expect(() => parseRouteRecord('{"version":2,"routes":[]}')).toThrow();
     expect(() => parseRouteRecord('{"version":1,"routes":[{"id":"x"}]}')).toThrow();
+    expect(() =>
+      parseRouteRecord(
+        '{"version":1,"routes":[{"id":"x","platform":"any","entrypoint":"e","containment":"c","deadline":"d","ownership":"o","evidence":"v","qualification":"qualified","hardTimeout":{"osProcess":"yes"}}]}',
+      ),
+    ).toThrow(/hardTimeout/);
   });
 });
 
@@ -127,6 +141,60 @@ describe("the shipped route record", () => {
     const rec = loadRouteRecord(SHIPPED_RECORD_PATH);
     expect(rec.routes.length).toBeGreaterThan(0);
     expect(rec.routes.find((r) => r.id === ROUTE_RUNNER_REAL_HOST)?.qualification).toBe("unknown");
+  });
+});
+
+describe("hardTimeout contract", () => {
+  it("refuses a qualified route with no hardTimeout declaration", () => {
+    const { hardTimeout: _drop, ...noHt } = route(ROUTE_RUNNER_FAKE_HOST, "qualified");
+    const admission = admitRoute(record(noHt), "darwin", ROUTE_RUNNER_FAKE_HOST);
+    expect(admission.admit).toBe(false);
+    if (!admission.admit) {
+      expect(admission.reason).toContain("hardTimeout");
+    }
+  });
+
+  it("refuses a qualified OS-process route missing either requirement", () => {
+    for (const hardTimeout of [
+      { osProcess: true, independentDeadline: false, nonEscapeContainment: true },
+      { osProcess: true, independentDeadline: true, nonEscapeContainment: false },
+      { osProcess: true, independentDeadline: false, nonEscapeContainment: false },
+    ]) {
+      const candidate = {
+        ...route(ROUTE_RUNNER_REAL_HOST, "qualified"),
+        hardTimeout,
+      };
+      const admission = admitRoute(record(candidate), "darwin", ROUTE_RUNNER_REAL_HOST);
+      expect(admission.admit).toBe(false);
+      if (!admission.admit) {
+        expect(admission.reason).toContain("independentDeadline");
+      }
+    }
+  });
+
+  it("admits a qualified OS-process route declaring both requirements", () => {
+    const candidate = {
+      ...route(ROUTE_RUNNER_REAL_HOST, "qualified"),
+      hardTimeout: {
+        osProcess: true,
+        independentDeadline: true,
+        nonEscapeContainment: true,
+      },
+    };
+    const admission = admitRoute(record(candidate), "darwin", ROUTE_RUNNER_REAL_HOST);
+    expect(admission.admit).toBe(true);
+  });
+
+  it("does not impose the contract on unqualified routes", () => {
+    const admission = admitRoute(
+      record(route(ROUTE_RUNNER_REAL_HOST, "unknown")),
+      "darwin",
+      ROUTE_RUNNER_REAL_HOST,
+    );
+    expect(admission.admit).toBe(false);
+    if (!admission.admit) {
+      expect(admission.reason).toContain("unknown");
+    }
   });
 });
 

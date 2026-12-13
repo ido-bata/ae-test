@@ -37,6 +37,19 @@ export type ExecutionRoute = {
   readonly qualification: RouteQualification;
   /** Why the route is not qualified; required when not "qualified". */
   readonly blockedReason?: string;
+  /**
+   * Structured hard-timeout contract declaration. Required on every
+   * `qualified` route: `osProcess` states whether the route spawns an OS
+   * process, and when it does `independentDeadline` (an enforcer that
+   * survives runner death) and `nonEscapeContainment` (detached helpers
+   * cannot escape the boundary) must both be true — a qualified
+   * OS-process route that cannot show both is refused at admission.
+   */
+  readonly hardTimeout?: {
+    readonly osProcess: boolean;
+    readonly independentDeadline: boolean;
+    readonly nonEscapeContainment: boolean;
+  };
 };
 
 export type RouteRecord = {
@@ -83,6 +96,18 @@ export function parseRouteRecord(raw: string): RouteRecord {
     if (platform !== "any" && typeof platform !== "string") {
       throw new Error(`route ${String(entry["id"])}: platform must be a string or "any"`);
     }
+    const hardTimeout = entry["hardTimeout"];
+    if (
+      hardTimeout !== undefined &&
+      (!isRecord(hardTimeout) ||
+        typeof hardTimeout["osProcess"] !== "boolean" ||
+        typeof hardTimeout["independentDeadline"] !== "boolean" ||
+        typeof hardTimeout["nonEscapeContainment"] !== "boolean")
+    ) {
+      throw new Error(
+        `route ${String(entry["id"])}: hardTimeout must declare osProcess, independentDeadline and nonEscapeContainment booleans`,
+      );
+    }
     routes.push({
       id: entry["id"],
       platform: platform as ExecutionRoute["platform"],
@@ -95,6 +120,11 @@ export function parseRouteRecord(raw: string): RouteRecord {
       ...(typeof entry["blockedReason"] === "string"
         ? { blockedReason: entry["blockedReason"] }
         : {}),
+      ...(hardTimeout === undefined
+        ? {}
+        : {
+            hardTimeout: hardTimeout as NonNullable<ExecutionRoute["hardTimeout"]>,
+          }),
     });
   }
   return { version: 1, routes };
@@ -129,6 +159,30 @@ export function admitRoute(
       reason:
         `route "${routeId}" is ${route.qualification} on ${platform}` +
         (route.blockedReason === undefined ? "" : `: ${route.blockedReason}`),
+    };
+  }
+  // A qualified route must carry the structured hard-timeout contract.
+  // OS-process routes additionally must declare BOTH an independent
+  // deadline enforcer and non-escape containment — a qualified claim
+  // without them is refused here even if the record was hand-built and
+  // never passed through parseRouteRecord.
+  const ht = route.hardTimeout;
+  if (ht === undefined) {
+    return {
+      admit: false,
+      reason: `route "${routeId}" is qualified but declares no hardTimeout contract`,
+    };
+  }
+  if (
+    ht.osProcess &&
+    !(ht.independentDeadline && ht.nonEscapeContainment)
+  ) {
+    return {
+      admit: false,
+      reason:
+        `route "${routeId}" is qualified for an OS-process workload but ` +
+        `lacks the required contract: independentDeadline=${ht.independentDeadline}, ` +
+        `nonEscapeContainment=${ht.nonEscapeContainment}`,
     };
   }
   return { admit: true, route };
