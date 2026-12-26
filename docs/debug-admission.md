@@ -15,6 +15,17 @@ The worker's monotonic start time is valid only on the same host. The
 runner acquires once and passes the original deadline and one-use grant
 to the fixture path. A missing authority or expired grant prevents launch.
 
+The nine request fields are schema, operation, job, target, resource,
+candidate, runner, tMs and dMs (positive integer milliseconds, T <= D <= 60000).
+The runner digest is SHA-256 of the concatenated binary SHA-256 digests of
+`dist/runner.js`, `dist/admission/synthetic-probe.js`, `dist/fixture.js` and
+`package.json`, in that order. It detects drift, not caller identity.
+Worker replies echo the scope and bind request ID, monotonic start, generation
+and report digest without returning the grant nonce. The regular suite
+lifecycle writes `report.json`; no external spec is loaded. T bounds the
+operation and D bounds the wait including teardown. A failed or stalled
+teardown cannot promote a confirmed operation to a successful probe.
+
 The result confirms delivery, not cleanup. Treat a lost response as unknown;
 do not retry. Even successful teardown leaves re-entry blocked pending
 independent reconciliation and requalification. The synthetic authority

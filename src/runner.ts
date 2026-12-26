@@ -303,6 +303,12 @@ function specLoadResult({ file, error }: SpecLoadError, index: number): TestResu
 }
 
 export async function run(options: RunOptions): Promise<RunSummary> {
+  return runSuite(options);
+}
+
+/** Internal declarations use the normal lifecycle without loading specs or
+ * reading or clearing another suite's global registration state. */
+export async function runSuite(options: RunOptions, fixed?: TestDeclaration): Promise<RunSummary> {
   const { registeredTests } = await import("./registry.js");
   const began = Date.now();
 
@@ -330,14 +336,14 @@ export async function run(options: RunOptions): Promise<RunSummary> {
   // A run owns the registry it executes. Without this, a second `run()` in
   // the same process would see the first run's registrations plus its own and
   // report duplicates.
-  clearRegistry();
+  if (!fixed) clearRegistry();
   // A spec that fails to import is that file's failure, not the whole run's:
   // the remaining files still load and execute, and the report keeps the
   // load error next to the results it did produce.
-  const loadErrors = await loadSpecsIsolated(options.files, options.signal);
+  const loadErrors = fixed ? [] : await loadSpecsIsolated(options.files, options.signal);
 
   const capabilityFilter = options.capabilityFilter;
-  const declared = registeredTests().filter(
+  const declared = (fixed ? [fixed] : registeredTests()).filter(
     (candidate) =>
       (options.grep === undefined || candidate.title.includes(options.grep)) &&
       (capabilityFilter === undefined ||
