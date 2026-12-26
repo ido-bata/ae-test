@@ -32,6 +32,21 @@ independent reconciliation and requalification. The synthetic authority
 does not authenticate callers or contain OS processes. These functions
 neither qualify native execution nor change ordinary CLI admission.
 
+## Managed fake jobs
+
+`run` reserves `ae-test:managed-fake/v1` as a single in-process fake test.
+It cannot be mixed with imported files or a caller-selected transport. Only
+`files` and `resultsDir` are accepted. The supervisor sets
+`AE_MANAGED_FAKE_CHANNEL=runner/v1` to distinguish its inherited IPC from
+unrelated process channels. This marker is not a credential. The runner
+requires a one-use handoff before creating the generation directory.
+
+The declaration creates one composition and checks its name. The
+`lost-response` fault withholds the transport response after invocation.
+Only the outside supervisor can stop the runner and independently decide
+whether re-entry is safe. This test contract is not native admission,
+an arbitrary spec executor, or a replacement for ordinary CLI policy.
+
 ## Rule
 
 A route is admitted only when its record entry is `qualified` for the

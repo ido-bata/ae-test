@@ -43,6 +43,7 @@ import {
   type FixtureOptions,
 } from "./fixture.js";
 import { RouteAdmissionError, RouteGate } from "./admission/route-gate.js";
+import { fixedSpec, runManaged } from "./admission/managed.js";
 import { DEFAULT_TIMEOUT_MS, clearRegistry, projectRelative, setDeclaringFile } from "./registry.js";
 import { InputExpectation } from "./expectations/input-expect.js";
 import { TimelineExpectation } from "./expectations/timeline-expect.js";
@@ -303,6 +304,7 @@ function specLoadResult({ file, error }: SpecLoadError, index: number): TestResu
 }
 
 export async function run(options: RunOptions): Promise<RunSummary> {
+  if (options.files.includes(fixedSpec)) return runManaged(options, runSuite);
   return runSuite(options);
 }
 
