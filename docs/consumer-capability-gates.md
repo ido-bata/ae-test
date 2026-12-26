@@ -1,6 +1,6 @@
 # Consumer integration — runner and GUI capability gates
 
-Authority: #143–#145, #148–#157, [dependency policy](../../dependency-on-ae-a8n.md), runner/fixture contracts. Parent ido-bata/ae-a8n#337; upstream task projection #617. This fixes the dependency semantics for existing tickets without reducing their acceptance criteria.
+Authority: #143–#145, #148–#157, [dependency policy](dependency-on-ae-a8n.md), runner/fixture contracts. Parent ido-bata/ae-a8n#337; upstream task projection #617. This fixes the dependency semantics for existing tickets without reducing their acceptance criteria.
 
 ## Plan A — runner
 

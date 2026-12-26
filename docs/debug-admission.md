@@ -3,8 +3,34 @@
 Issue #173 implements the `debug-execution` admission contract for every
 execution path that can start or observe a real After Effects. This
 document is the entry-point inventory and the current qualification state;
-`debug-routes.json` is the machine-readable route record enforced by
+`.config/debug-routes.json` is the machine-readable route record enforced by
 `src/admission/routes.ts` + `src/admission/route-gate.ts` at `TestFixture.session()`.
+
+## Synthetic target probes
+
+`runSyntheticProbe` runs only `fake.version` on the in-process fake transport.
+`handleWorkerProbe` accepts the same operation over a supervisor-provided
+channel. Both require `ae-a8n.synthetic-probe/v1` and a test authority.
+The worker's monotonic start time is valid only on the same host. The
+runner acquires once and passes the original deadline and one-use grant
+to the fixture path. A missing authority or expired grant prevents launch.
+
+The nine request fields are schema, operation, job, target, resource,
+candidate, runner, tMs and dMs (positive integer milliseconds, T <= D <= 60000).
+The runner digest is SHA-256 of the concatenated binary SHA-256 digests of
+`dist/runner.js`, `dist/admission/synthetic-probe.js`, `dist/fixture.js` and
+`package.json`, in that order. It detects drift, not caller identity.
+Worker replies echo the scope and bind request ID, monotonic start, generation
+and report digest without returning the grant nonce. The regular suite
+lifecycle writes `report.json`; no external spec is loaded. T bounds the
+operation and D bounds the wait including teardown. A failed or stalled
+teardown cannot promote a confirmed operation to a successful probe.
+
+The result confirms delivery, not cleanup. Treat a lost response as unknown;
+do not retry. Even successful teardown leaves re-entry blocked pending
+independent reconciliation and requalification. The synthetic authority
+does not authenticate callers or contain OS processes. These functions
+neither qualify native execution nor change ordinary CLI admission.
 
 ## Rule
 
@@ -17,7 +43,7 @@ with a `RouteAdmissionError`. The refusal is reported in `report.json` as
 from a skip: nothing was launched.
 
 Every `qualified` route must also carry the structured `hardTimeout`
-contract in `debug-routes.json`: `osProcess` states whether the route
+contract in `.config/debug-routes.json`: `osProcess` states whether the route
 spawns an OS process, and an OS-process route must additionally declare
 `independentDeadline` and `nonEscapeContainment` as `true`. `admitRoute`
 refuses a qualified route missing the declaration, or an OS-process route

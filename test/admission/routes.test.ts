@@ -10,6 +10,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
 import type { HostTransport } from "@ido-bata/ae-a8n";
@@ -28,7 +29,7 @@ import {
 } from "../../dist/index.js";
 import type { RouteRecord, RunOptions } from "../../dist/index.js";
 
-const SHIPPED_RECORD_PATH = resolve(import.meta.dirname, "..", "..", "debug-routes.json");
+const SHIPPED_RECORD_PATH = resolve(import.meta.dirname, "..", "..", ".config", "debug-routes.json");
 
 let dir: string;
 let specsDir: string;
@@ -52,7 +53,7 @@ function writeSpec(name: string, body: string): string {
   const path = join(specsDir, name);
   writeFileSync(
     path,
-    `import { test, expect } from "${resolve(import.meta.dirname, "..", "..", "dist", "index.js")}";\n${body}`,
+    `import { test, expect } from "${pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href}";\n${body}`,
     "utf-8",
   );
   return path;

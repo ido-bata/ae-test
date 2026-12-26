@@ -41,7 +41,7 @@ try {
   const entry = packed[0];
   tarball = join(workdir, entry.filename);
   const files = entry.files.map((/** @type {{ path: string }} */ f) => f.path);
-  for (const required of ["dist/index.js", "dist/index.d.ts", "dist/cli.js", "LICENSE", "README.md", "docs/CHANGELOG.md"]) {
+  for (const required of ["dist/index.js", "dist/index.d.ts", "dist/cli.js", ".config/debug-routes.json", "LICENSE", "README.md", "docs/CHANGELOG.md"]) {
     if (!files.includes(required)) fail(`${required} is not in the tarball`);
   }
   const unexpected = files.filter((/** @type {string} */ f) => /\.map$|^src\/|^test\/|^specs\/|^fixtures\//.test(f));
@@ -119,6 +119,7 @@ test("fails on purpose", async ({ expect }) => { expect(1).toBe(2); });
   ConfigError, ConformanceError, DEFAULT_BASELINE_DIR, DEFAULT_RESULTS_DIR,
   DEFAULT_SPEC_PATTERNS, DEFAULT_TIMEOUT_MS, HostNotOwnedError, SnapshotStore,
   TestContextRevokedError, TestFixture, buildConformanceReport, clearRegistry, countByStatus, discoverSpecs,
+  handleWorkerProbe, runSyntheticProbe,
   envBlockReason, evaluateCompatibility, exitCodeFor, expect, expectFrame,
   findConfigFile, formatFailure, formatResultLine, formatRun, formatSummary,
   hasFailures, hostProvenance, loadCapabilityCatalog, loadConfigFile, loadTestFiles,
@@ -133,10 +134,15 @@ import type {
   ConformanceReport, ConformanceResult, ConformanceRunOptions, ConformanceVerification,
   Fixture, FixtureDigest, FixtureOptions, HostProvenance, ImageComparisonOptions,
   ImageDifference, LoadedConfig, RenderedFrame, RunOptions, RunSummary, SessionFacts,
+  ProbeAuthority, SyntheticProbeRequest,
   SnapshotStoreOptions, TestContext, TestDeclaration, TestFailure, TestFn, TestInfo,
   TestOptions, TestResult, TestStatus,
 } from "@ido-bata/ae-test";
 
+function probe(request: SyntheticProbeRequest, authority: ProbeAuthority) {
+  return runSyntheticProbe(request, "results", authority);
+}
+void probe; void handleWorkerProbe;
 const options: RunOptions = {
   files: ["spec.mjs"],
   signal: undefined,

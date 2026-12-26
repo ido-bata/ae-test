@@ -160,7 +160,7 @@ ae-a8n carries proven Windows owned-session evidence).
 
 ## 1.1.0
 
-Minor release on the 1.x contract frozen by [docs/api.md](docs/api.md):
+Minor release on the 1.x contract frozen by [docs/api.md](api.md):
 additive changes only. Depends on `@ido-bata/ae-a8n` `0.2.0` exactly
 (unchanged).
 
@@ -194,7 +194,7 @@ additive changes only. Depends on `@ido-bata/ae-a8n` `0.2.0` exactly
 First stable release, published under the `latest` dist-tag. Depends on
 `@ido-bata/ae-a8n` `0.2.0` exactly.
 
-The public contract is frozen by [docs/api.md](docs/api.md): the export
+The public contract is frozen by [docs/api.md](api.md): the export
 surface, config/report/conformance/diff formats, CLI exit codes, timeout
 and interruption semantics, context revocation, and the semver rules
 (breaking changes are major-only from here). Everything since
@@ -442,7 +442,7 @@ ae-a8n `0.1.0-alpha.1` fixes noted below.
 ### Not yet
 
 - Real After Effects verification of this version. The macOS real-host table
-  in [docs/verification.md](docs/verification.md) still names
+  in [docs/verification.md](verification.md) still names
   `0.1.0-alpha.0`; nothing here has been run against a real host yet, and an
   isolated-session run needs the helper account described there.
 

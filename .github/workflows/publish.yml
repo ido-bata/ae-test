@@ -54,8 +54,8 @@ env:
   NPM_CLI_VERSION: "11.19.1"
 
 concurrency:
-  group: publish-${{ github.ref }}
-  cancel-in-progress: false
+  group: publish-check-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -158,6 +158,9 @@ jobs:
           retention-days: 7
 
   stage:
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
     needs: verify
     if: needs.verify.outputs.publish == 'true'
     runs-on: ubuntu-latest
@@ -211,6 +214,9 @@ jobs:
   # a version that is not live there is refused by the script. Idempotent —
   # an already-mirrored version is a no-op.
   github-packages:
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
     if: github.event_name == 'workflow_dispatch' && inputs.github_packages_version != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10

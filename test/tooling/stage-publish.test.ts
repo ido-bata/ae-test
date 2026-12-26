@@ -172,10 +172,10 @@ describe("resolveNpmCli", () => {
   });
 
   it("does not guess past a shim on PATH, and takes the npm installed with node", () => {
-    const shim = "/home/u/.local/share/mise/shims/npm";
+    const shim = "/opt/mise/shims/npm";
     const besideNode = posix.join("/opt/node/bin", "..", "lib", "node_modules", "npm", "bin", "npm-cli.js");
     const resolved = stage.resolveNpmCli({
-      env: { PATH: "/home/u/.local/share/mise/shims:/usr/local/bin" },
+      env: { PATH: `${posix.dirname(shim)}:/usr/local/bin` },
       platform: "linux",
       execPath: "/opt/node/bin/node",
       ...fs([shim, "/usr/local/bin/npm", POSIX_CLI, besideNode], { "/usr/local/bin/npm": POSIX_CLI }),

@@ -110,6 +110,7 @@ export type {
 } from "./circuit-breaker.js";
 
 export { HostNotOwnedError, TestContextRevokedError, TestFixture } from "./fixture.js";
+export { handleWorkerProbe, runSyntheticProbe, type ProbeAuthority, type SyntheticProbeRequest } from "./admission/synthetic-probe.js";
 export type { FixtureOptions } from "./fixture.js";
 
 export {
