@@ -47,6 +47,11 @@ candidate, generation, operation and budgets. `AE_MANAGED_FAKE_UNTIL`
 caps the handshake using the same host's monotonic clock; it must agree
 with the signed cutoff. Teardown consumes only the time remaining to the
 original recovery deadline. Neither the key nor a grant ships in the package.
+The runner stages final bytes in `report.json.pending`, leaving `report.json`
+partial until the supervisor accepts the proposal for this generation and
+digest. A staged file is never a result. The worker separately requires the
+signed receipt for the same bytes after runner exit; a file alone proves
+neither job success nor eligibility for another run.
 
 The declaration creates one composition and checks its name. The
 `lost-response` fault withholds the transport response after invocation.

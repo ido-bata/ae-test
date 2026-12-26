@@ -15,17 +15,31 @@ it("binds a single inherited channel and never renews a managed cleanup budget",
   cpSync("package.json", join(pkg, "package.json"));
   writeFileSync(join(root, ".managed-fake.pub"), publicKey.export({ type: "spki", format: "pem" }));
   const spec = "ae-test:managed-fake/v1";
-  for (const mode of ["late", "stalled", "silent", "changed", "disconnect", "passed"]) {
+  for (const mode of ["write-late", "write-disconnect", "no-receipt", "wrong-hash", "late", "stalled", "silent", "changed", "disconnect", "passed"]) {
     const output = join(root, mode);
     mkdirSync(output);
     const child = spawn(process.execPath, ["--input-type=module", "-e", `
       import { run, TestFixture } from ${JSON.stringify(pathToFileURL(join(pkg, "dist/index.js")).href)};
       import { once } from "node:events";
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
       const input = once(process, "message");
       process.send("ready");
       const [{until, mode}] = await input;
       process.env.AE_MANAGED_FAKE_UNTIL = String(until);
       const now = () => Number(process.hrtime.bigint())/1e6;
+      if (mode.startsWith("write-")) {
+        const write = fs.writeFileSync;
+        fs.writeFileSync = (file, data, ...args) => {
+          if (typeof data === "string" && data.includes("ae-test.report/v1") && !JSON.parse(data).partial) {
+            console.log("final-write");
+            if (mode === "write-disconnect") process.disconnect();
+            else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, until-now()+100);
+          }
+          return write(file, data, ...args);
+        };
+        syncBuiltinESMExports();
+      }
       if (mode === "late" || mode === "stalled") {
         TestFixture.prototype.teardown = async () => {
           console.log("cleanup");
@@ -51,6 +65,13 @@ it("binds a single inherited channel and never renews a managed cleanup budget",
     const generation = randomUUID();
     child.on("message", (message: Record<string, unknown>) => {
       if (message.action === "sent") { sent++; return; }
+      if (message.action === "complete") {
+        if (mode === "no-receipt") { child.disconnect(); return; }
+        const payload = mode === "wrong-hash" ? { ...message, reportSha256: "b".repeat(64) } : message;
+        const signature = sign(null, Buffer.from(JSON.stringify([process.pid, child.pid, payload])), privateKey);
+        child.send({ signature: signature.toString("base64") });
+        return;
+      }
       if (mode === "silent") return;
       if (mode === "disconnect") { child.disconnect(); return; }
       const grant = { ...message, spec, generation, started, tMs, dMs: tMs,
@@ -70,9 +91,10 @@ it("binds a single inherited channel and never renews a managed cleanup budget",
     } else {
       expect(sent).toBe(1);
       if (mode !== "passed") {
-        expect(text).toContain("cleanup");
+        if (mode.startsWith("write-")) expect(text).toContain("final-write");
+        if (mode === "late" || mode === "stalled") expect(text).toContain("cleanup");
         expect(JSON.parse(readFileSync(join(output, generation, "report.json"), "utf8"))).toMatchObject({ partial: true });
-      }
+      } else expect(JSON.parse(readFileSync(join(output, generation, "report.json"), "utf8"))).not.toHaveProperty("partial");
     }
   }
 }, 60000);
