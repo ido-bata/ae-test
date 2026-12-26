@@ -1,5 +1,6 @@
-import { createPublicKey, randomUUID, verify } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync } from "node:fs";
+import { once } from "node:events";
 import { join } from "node:path";
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
 import type { RunOptions, runSuite } from "../runner.js";
@@ -104,8 +105,27 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
   try {
     const result = await Promise.race([suite, interrupted]);
     left();
+    const reportSha256 = createHash("sha256").update(`${JSON.stringify(result, null, 2)}\n`).digest("hex");
+    const pending = `${result.reportPath}.pending`;
+    if (createHash("sha256").update(readFileSync(pending)).digest("hex") !== reportSha256) {
+      throw new Error("Staged report mismatch");
+    }
+    left();
+    const proposal = { channel, action: "complete", request, generation, job: grant.job,
+      candidate: grant.candidate, started, tMs, dMs, spec: fixedSpec, reportSha256 };
+    const accepted = once(process, "message", { signal: controller.signal });
+    process.send?.(proposal, error => { if (error) lost(); });
+    const [reply] = await Promise.race([accepted, interrupted]) as [Record<string, unknown>];
+    const receipt = Buffer.from(JSON.stringify([process.ppid, process.pid, proposal]));
+    if (typeof reply.signature !== "string" || !verify(null, receipt, owner, Buffer.from(reply.signature, "base64"))) {
+      throw new Error("Invalid completion receipt");
+    }
+    left();
+    renameSync(pending, result.reportPath);
+    left();
     return result;
   } finally {
+    controller.abort();
     clearTimeout(timer);
     process.off("disconnect", lost);
   }

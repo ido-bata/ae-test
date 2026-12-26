@@ -506,7 +506,9 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
       Number(process.hrtime.bigint()) / 1e6 >= cleanupDeadline)) {
     throw new Error("Managed completion unverified; partial report retained");
   }
-  writeFileSync(reportPath, `${JSON.stringify(summary, null, 2)}\n`, "utf-8");
+  const bytes = `${JSON.stringify(summary, null, 2)}\n`;
+  if (cleanupDeadline === undefined) writeFileSync(reportPath, bytes, "utf-8");
+  else writeFileSync(`${reportPath}.pending`, bytes, { flag: "wx" });
   return summary;
 }
 
