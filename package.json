@@ -35,7 +35,7 @@
     "dist",
     "examples",
     "docs/CHANGELOG.md",
-    "debug-routes.json"
+    ".config/debug-routes.json"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

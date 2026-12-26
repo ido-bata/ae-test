@@ -132,7 +132,7 @@ export type RunOptions = {
   readonly circuitBreaker?: Partial<CircuitBreakerLimits>;
   /**
    * Debug-route gate shared by every fixture in the run. Defaults to the
-   * shipped `debug-routes.json` record; tests inject a fixture record.
+   * shipped `.config/debug-routes.json` record; tests inject a fixture record.
    */
   readonly routeGate?: RouteGate;
 };

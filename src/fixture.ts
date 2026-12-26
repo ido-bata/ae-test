@@ -122,7 +122,7 @@ export type FixtureOptions = {
   readonly hostEnv?: Readonly<Record<string, string>>;
   /**
    * Debug-route gate shared by the whole run. Defaults to a per-fixture gate
-   * over the shipped `debug-routes.json`; the runner passes one gate so a
+   * over the shipped `.config/debug-routes.json`; the runner passes one gate so a
    * residual closure quarantines every later session in the run.
    */
   readonly routeGate?: RouteGate;

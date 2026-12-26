@@ -1,0 +1,16 @@
+{
+  "exceptions": [
+    {
+      "path": "__snapshots__/conformance/script-invocation-darwin-arm64-ae-26.5.3x9-9/scripts_conformance_scripting_mjs_4_real_gaussian_blur.png",
+      "reason": "scripts/conformance/scripting.mjs compares real-gaussian-blur against this Darwin arm64 PNG. Preserve the lossless frame paired with the Darwin .sha256 for pixel diffs."
+    },
+    {
+      "path": "__snapshots__/conformance/script-invocation-win32-x64-ae-26.5.3x9-9/scripts_conformance_scripting_mjs_4_real_gaussian_blur.png",
+      "reason": "The win32 x64 real-gaussian-blur baseline in scripts/conformance/scripting.mjs has its own .sha256 and pixel reference. Conversion would invalidate the Windows comparison."
+    },
+    {
+      "path": "__snapshots__/fake-in-process/fixtures_plugin_render_spec_ts_1_main_frame_0.png",
+      "reason": "fixtures/plugin-render.spec.ts compares main-frame-0 to this in-process PNG golden. Snapshot mismatch analysis requires its exact pixels and paired .sha256."
+    }
+  ]
+}

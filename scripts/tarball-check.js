@@ -41,7 +41,7 @@ try {
   const entry = packed[0];
   tarball = join(workdir, entry.filename);
   const files = entry.files.map((/** @type {{ path: string }} */ f) => f.path);
-  for (const required of ["dist/index.js", "dist/index.d.ts", "dist/cli.js", "LICENSE", "README.md", "docs/CHANGELOG.md"]) {
+  for (const required of ["dist/index.js", "dist/index.d.ts", "dist/cli.js", ".config/debug-routes.json", "LICENSE", "README.md", "docs/CHANGELOG.md"]) {
     if (!files.includes(required)) fail(`${required} is not in the tarball`);
   }
   const unexpected = files.filter((/** @type {string} */ f) => /\.map$|^src\/|^test\/|^specs\/|^fixtures\//.test(f));

@@ -55,7 +55,7 @@ Worktree を使う場合、作成・削除は必ず `mise run worktree:setup` / 
 
 ## Native debug admission（必須）
 
-実機の After Effects 起動・観測・GUI 操作・real-host example に関わる経路へ着手する前に、最新正式 [aude-skills](https://github.com/rebuildup/aude-skills/releases/latest) の `debug-execution` と該当 platform / hard-timeout references を読む。正式導入・lock・実行境界の受入条件は [#173](https://github.com/ido-bata/ae-test/issues/173) を正本とし、入口一覧と資格状態は [`docs/debug-admission.md`](docs/debug-admission.md)、機械可読の正本は `debug-routes.json`。
+実機の After Effects 起動・観測・GUI 操作・real-host example に関わる経路へ着手する前に、最新正式 [aude-skills](https://github.com/rebuildup/aude-skills/releases/latest) の `debug-execution` と該当 platform / hard-timeout references を読む。正式導入・lock・実行境界の受入条件は [#173](https://github.com/ido-bata/ae-test/issues/173) を正本とし、入口一覧と資格状態は [`docs/debug-admission.md`](docs/debug-admission.md)、機械可読の正本は `.config/debug-routes.json`。
 
 - 等価な headless / fake-host / CLI/API を優先。qualified でない経路は `AfterEffects.launch` 前に BLOCKED(`RouteAdmissionError`、report の `failure.admission`)。fixture teardown の residual が present/unknown なら run 全体を quarantine し、手動 `RouteGate.reconcile()` まで再入場を拒否する。
 - 非標準 GUI、直接/間接の生 OS 入力、activation、clipboard、権限付与は現在 interaction の方法・対象・時間・scope 別の明示認可を必要とする。idle、過去認可、委譲、release gate、製品の permit は代替しない。ユーザーの AE を終了しない。
