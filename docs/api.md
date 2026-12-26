@@ -43,6 +43,7 @@ export の追加は minor、削除・改名・意味変更は breaking。型の�
 | `countByStatus`, `hasFailures`, `exitCodeFor` | 結果集計・exit code 判定 |
 | `formatRun`, `formatResultLine`, `formatFailure`, `formatSummary` | 人間向け出力整形 |
 | `SnapshotStore`, `TestFixture`, `HostNotOwnedError`, `TestContextRevokedError` | 上級者向け構築要素・error 型 |
+| `runSyntheticProbe`, `handleWorkerProbe`, 型 `SyntheticProbeRequest`, `ProbeAuthority` | [合成試験専用の入口](debug-admission.md#synthetic-target-probes)。同一ホストで `fake.version` の配信を確認する。成功しても回収は未確認で、再入場や実機操作を許可しない。 |
 | `AE_TEST_VERSION` | パッケージ version 定数 |
 | `DEFAULT_TIMEOUT_MS`, `DEFAULT_RESULTS_DIR`, `DEFAULT_BASELINE_DIR` | 既定値の公開定数 |
 

@@ -119,6 +119,7 @@ test("fails on purpose", async ({ expect }) => { expect(1).toBe(2); });
   ConfigError, ConformanceError, DEFAULT_BASELINE_DIR, DEFAULT_RESULTS_DIR,
   DEFAULT_SPEC_PATTERNS, DEFAULT_TIMEOUT_MS, HostNotOwnedError, SnapshotStore,
   TestContextRevokedError, TestFixture, buildConformanceReport, clearRegistry, countByStatus, discoverSpecs,
+  handleWorkerProbe, runSyntheticProbe,
   envBlockReason, evaluateCompatibility, exitCodeFor, expect, expectFrame,
   findConfigFile, formatFailure, formatResultLine, formatRun, formatSummary,
   hasFailures, hostProvenance, loadCapabilityCatalog, loadConfigFile, loadTestFiles,
@@ -133,10 +134,15 @@ import type {
   ConformanceReport, ConformanceResult, ConformanceRunOptions, ConformanceVerification,
   Fixture, FixtureDigest, FixtureOptions, HostProvenance, ImageComparisonOptions,
   ImageDifference, LoadedConfig, RenderedFrame, RunOptions, RunSummary, SessionFacts,
+  ProbeAuthority, SyntheticProbeRequest,
   SnapshotStoreOptions, TestContext, TestDeclaration, TestFailure, TestFn, TestInfo,
   TestOptions, TestResult, TestStatus,
 } from "@ido-bata/ae-test";
 
+function probe(request: SyntheticProbeRequest, authority: ProbeAuthority) {
+  return runSyntheticProbe(request, "results", authority);
+}
+void probe; void handleWorkerProbe;
 const options: RunOptions = {
   files: ["spec.mjs"],
   signal: undefined,
