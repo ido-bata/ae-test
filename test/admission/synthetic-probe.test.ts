@@ -2,7 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, it, vi } from "vitest";
-import { handleWorkerProbe, runSyntheticProbe, TestFixture, type SyntheticProbeRequest } from "../../dist/index.js";
+import { handleWorkerProbe, run, runSyntheticProbe, TestFixture, type SyntheticProbeRequest } from "../../dist/index.js";
+
+it("rejects a managed job without a target owner before importing any spec", async () => {
+  const resultsDir = resolve(".tmp", "runs", randomUUID());
+  await expect(run({ files: ["ae-test:managed-fake/v1", "foreign.mjs"], resultsDir }))
+    .rejects.toThrow(/admission unavailable/);
+  expect(existsSync(resultsDir)).toBe(false);
+});
 
 const runner = createHash("sha256");
 for (const file of ["dist/runner.js", "dist/admission/synthetic-probe.js", "dist/fixture.js", "package.json"]) {
