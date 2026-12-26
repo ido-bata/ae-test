@@ -106,6 +106,11 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
     const result = await Promise.race([suite, interrupted]);
     left();
     const reportSha256 = createHash("sha256").update(`${JSON.stringify(result, null, 2)}\n`).digest("hex");
+    const pending = `${result.reportPath}.pending`;
+    if (createHash("sha256").update(readFileSync(pending)).digest("hex") !== reportSha256) {
+      throw new Error("Staged report mismatch");
+    }
+    left();
     const proposal = { channel, action: "complete", request, generation, job: grant.job,
       candidate: grant.candidate, started, tMs, dMs, spec: fixedSpec, reportSha256 };
     const accepted = once(process, "message", { signal: controller.signal });
@@ -116,7 +121,7 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
       throw new Error("Invalid completion receipt");
     }
     left();
-    renameSync(`${result.reportPath}.pending`, result.reportPath);
+    renameSync(pending, result.reportPath);
     left();
     return result;
   } finally {

@@ -18,7 +18,8 @@ it("binds a single inherited channel and never renews a managed cleanup budget",
   for (const mode of ["write-late", "write-disconnect", "no-receipt", "wrong-hash", "late", "stalled", "silent", "changed", "disconnect", "passed"]) {
     const output = join(root, mode);
     mkdirSync(output);
-    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    const child = spawn(process.execPath, ["--permission", `--allow-fs-read=${root}`,
+      `--allow-fs-read=${resolve("node_modules")}`, `--allow-fs-write=${output}`, "--input-type=module", "-e", `
       import { run, TestFixture } from ${JSON.stringify(pathToFileURL(join(pkg, "dist/index.js")).href)};
       import { once } from "node:events";
       import fs from "node:fs";

@@ -508,7 +508,7 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
   }
   const bytes = `${JSON.stringify(summary, null, 2)}\n`;
   if (cleanupDeadline === undefined) writeFileSync(reportPath, bytes, "utf-8");
-  else writeFileSync(`${reportPath}.pending`, bytes, { flag: "wx", flush: true });
+  else writeFileSync(`${reportPath}.pending`, bytes, { flag: "wx" });
   return summary;
 }
 
