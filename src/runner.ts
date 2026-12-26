@@ -310,7 +310,7 @@ export async function run(options: RunOptions): Promise<RunSummary> {
 
 /** Internal declarations use the normal lifecycle without loading specs or
  * reading or clearing another suite's global registration state. */
-export async function runSuite(options: RunOptions, fixed?: TestDeclaration): Promise<RunSummary> {
+export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cleanupDeadline?: number): Promise<RunSummary> {
   const { registeredTests } = await import("./registry.js");
   const began = Date.now();
 
@@ -436,6 +436,7 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration): Pr
       updateSnapshots: options.updateSnapshots ?? false,
       signal: options.signal,
       teardownTimeoutMs: options.teardownTimeoutMs,
+      cleanupDeadline,
       drainTimeoutMs: options.drainTimeoutMs,
       timeoutMs: options.timeoutMs,
       ...(options.projectsDir === undefined ? {} : { projectsDir: options.projectsDir }),
@@ -501,6 +502,10 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration): Pr
       ? {}
       : { conformancePath: conformance.path, conformanceOk: conformance.report.ok }),
   };
+  if (cleanupDeadline !== undefined && (!process.connected || options.signal?.aborted ||
+      Number(process.hrtime.bigint()) / 1e6 >= cleanupDeadline)) {
+    throw new Error("Managed completion unverified; partial report retained");
+  }
   writeFileSync(reportPath, `${JSON.stringify(summary, null, 2)}\n`, "utf-8");
   return summary;
 }
@@ -625,6 +630,7 @@ type OneTestOptions = {
   /** Aborts the in-flight wait; the session is still torn down. */
   signal?: AbortSignal | undefined;
   teardownTimeoutMs?: number | undefined;
+  cleanupDeadline?: number | undefined;
   drainTimeoutMs?: number | undefined;
   transport?: HostTransport;
   hostScript?: string;
@@ -1061,12 +1067,16 @@ async function boundedTeardown(
   fixture: TestFixture,
   options: OneTestOptions,
 ): Promise<CleanupOutcome | undefined> {
-  const teardownMs =
+  const remaining = () => options.cleanupDeadline === undefined ? Infinity :
+    options.cleanupDeadline - Number(process.hrtime.bigint()) / 1e6;
+  const exhausted = { status: "failed", name: "TeardownTimeoutError", message: "Managed cleanup deadline exceeded" } as const;
+  const teardownMs = Math.min(Math.floor(remaining()),
     options.teardownTimeoutMs ??
     Math.max(
       (options.timeoutMs ?? DEFAULT_TIMEOUT_MS) + TEARDOWN_MARGIN_MS,
       MIN_TEARDOWN_TIMEOUT_MS,
-    );
+    ));
+  if (teardownMs <= 0 && options.cleanupDeadline !== undefined) return exhausted;
   const teardown = fixture.teardown();
   let timer: NodeJS.Timeout | undefined;
   const expired = new Promise<CleanupOutcome>((resolvePromise) => {
@@ -1081,7 +1091,8 @@ async function boundedTeardown(
     );
   });
   try {
-    return await Promise.race([teardown, expired]);
+    const result = await Promise.race([teardown, expired]);
+    return remaining() <= 0 ? exhausted : result;
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);

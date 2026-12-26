@@ -39,7 +39,14 @@ It cannot be mixed with imported files or a caller-selected transport. Only
 `files` and `resultsDir` are accepted. The supervisor sets
 `AE_MANAGED_FAKE_CHANNEL=runner/v1` to distinguish its inherited IPC from
 unrelated process channels. This marker is not a credential. The runner
-requires a one-use handoff before creating the generation directory.
+requires a one-use handoff before creating the generation directory. The
+test deployment pins an Ed25519 public key at
+`node_modules/@ido-bata/.managed-fake.pub` outside the child's write scope.
+The signature covers the parent and child PIDs, the runner challenge, job,
+candidate, generation, operation and budgets. `AE_MANAGED_FAKE_UNTIL`
+caps the handshake using the same host's monotonic clock; it must agree
+with the signed cutoff. Teardown consumes only the time remaining to the
+original recovery deadline. Neither the key nor a grant ships in the package.
 
 The declaration creates one composition and checks its name. The
 `lost-response` fault withholds the transport response after invocation.
