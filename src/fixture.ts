@@ -24,8 +24,10 @@ import {
   REAL_TRANSPORT_KIND,
   type Artifact,
   type CleanupOutcome,
+  type CompCreationVerdict,
   type Fixture,
   type FixtureDigest,
+  type ReadbackRecord,
   type SessionFacts,
   type TestInfo,
 } from "./types.js";
@@ -133,6 +135,9 @@ export class TestFixture {
   readonly #info: TestInfo;
   #session: AfterEffects | undefined;
   readonly #attachments: Artifact[] = [];
+  /** Independent-readback verdicts this test produced, in order (#183). */
+  readonly #readbacks: CompCreationVerdict[] = [];
+  #readbackSeq = 0;
   /** Every project fixture this test resolved, in the order it first did. */
   readonly #fixtures: FixtureDigest[] = [];
   /**
@@ -414,6 +419,33 @@ export class TestFixture {
     };
     this.#attachments.push(artifact);
     return Promise.resolve(artifact);
+  }
+
+  /**
+   * Persists one independent-readback verdict as a `readback` artifact and
+   * keeps it for the test result. Runner bookkeeping, not test work: it
+   * does not assert the context is live, because a verdict computed while
+   * the body was still running is exactly the evidence a timed-out test
+   * needs afterwards.
+   */
+  recordReadback(record: ReadbackRecord): void {
+    const name = `readbacks/readback-${String(++this.#readbackSeq).padStart(3, "0")}.json`;
+    const path = join(this.#info.outputDir, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`);
+    const artifact: Artifact = {
+      name,
+      path,
+      bytes: statSync(path).size,
+      kind: "readback",
+    };
+    this.#attachments.push(artifact);
+    this.#readbacks.push(record.verdict);
+  }
+
+  /** Verdicts recorded so far, in the order the operations completed. */
+  readbackVerdicts(): readonly CompCreationVerdict[] {
+    return this.#readbacks;
   }
 
   /**
