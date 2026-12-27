@@ -184,6 +184,15 @@ class NeverLaunchTransport extends FakeAfterEffectsTransport {
   }
 }
 
+/** Counts launches while behaving like the normal fake host. */
+class CountingLaunchTransport extends FakeAfterEffectsTransport {
+  launches = 0;
+  override launch(): Promise<void> {
+    this.launches += 1;
+    return super.launch();
+  }
+}
+
 /** session launch answers only when the test releases it. */
 class GatedLaunchTransport extends FakeAfterEffectsTransport {
   launches = 0;
@@ -543,6 +552,90 @@ test("second", async ({ ae }) => { await ae.version(); });
       },
     });
     expect(summary.results[1]).toMatchObject({ status: "blocked" });
+  });
+
+  it("keeps the original short budget honest: normal work passes, unresolved work returns pending inside the deadline", async () => {
+    // The #189 acceptance budget — caller 1000 / stop 1200 / recovery
+    // 2000 ms — must still leave real execution time. A fixed headroom
+    // subtraction would refuse even a responsive spec before launch; the
+    // reserve is proportional so three quarters of the budget always
+    // remains for work and a quarter for the return path (issue #189).
+    const passFile = writeSpec(
+      "short-budget-pass.spec.ts",
+      `
+test("ok", async () => {
+  globalThis.__shortBodies = (globalThis.__shortBodies ?? 0) + 1;
+});
+`,
+    );
+    const passTransport = new CountingLaunchTransport();
+    const passDeadline = deadlineIn(1_000, 1_200, 2_000);
+    const passSummary = await run(
+      options(passFile, { transport: passTransport, deadline: passDeadline }),
+    );
+    const passReceivedAtMs = monotonicNowMs();
+    expect(passTransport.launches).toBe(1);
+    expect((globalThis as { __shortBodies?: number }).__shortBodies).toBe(1);
+    expect(passSummary.results[0]?.status).toBe("passed");
+    expect(passReceivedAtMs).toBeLessThanOrEqual(
+      passDeadline.callerDeadlineMs,
+    );
+
+    // Same budget, unresolved launch: one launch attempt, zero body runs,
+    // and the typed pending result is still received inside the caller
+    // deadline — then the tracker quarantines at the recovery deadline.
+    const hangFile = writeSpec(
+      "short-budget-hang.spec.ts",
+      `
+test("hangs", async ({ ae }) => {
+  globalThis.__shortBodies = (globalThis.__shortBodies ?? 0) + 1;
+  await ae.version();
+});
+`,
+    );
+    (globalThis as { __shortBodies?: number }).__shortBodies = 0;
+    const hangTransport = new NeverLaunchTransport();
+    const hangDeadline = deadlineIn(1_000, 1_200, 2_000);
+    const hangSummary = await run(
+      options(hangFile, { transport: hangTransport, deadline: hangDeadline }),
+    );
+    const hangReceivedAtMs = monotonicNowMs();
+    expect(hangTransport.launches).toBe(1);
+    expect((globalThis as { __shortBodies?: number }).__shortBodies).toBe(0);
+    expect(hangReceivedAtMs).toBeLessThanOrEqual(hangDeadline.callerDeadlineMs);
+    expect(hangSummary.results[0]).toMatchObject({
+      status: "timed-out",
+      failure: {
+        name: "RunDeadlineError",
+        phase: "launch",
+        recovery: { pending: true, reentry: "blocked" },
+      },
+    });
+    const record = await awaitRecoveryRecord();
+    expect(record.outcome).toBe("quarantined");
+
+    // Same budget shape with the caller deadline already spent: nothing
+    // starts — distinguished from the pending case above.
+    const expiredTransport = new CountingLaunchTransport();
+    const expiredDir = mkdtempSync(join(tmpdir(), "ae-test-expired-"));
+    extraDirs.push(expiredDir);
+    const expiredStart = monotonicNowMs();
+    const expiredSummary = await run(
+      options(passFile, {
+        transport: expiredTransport,
+        resultsDir: expiredDir,
+        deadline: {
+          callerDeadlineMs: expiredStart - 5,
+          stopDeadlineMs: expiredStart + 200,
+          recoveryDeadlineMs: expiredStart + 1_000,
+        },
+      }),
+    );
+    expect(expiredTransport.launches).toBe(0);
+    expect(expiredSummary.results[0]).toMatchObject({
+      status: "timed-out",
+      failure: { name: "RunDeadlineError", phase: "launch" },
+    });
   });
 
   it("returns at the caller deadline and lets the tracker drain to the stop deadline", async () => {
