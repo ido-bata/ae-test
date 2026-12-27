@@ -14,6 +14,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { monotonicNowMs } from "./recovery/clock.js";
+import type { EXTERNAL_ADMISSION } from "./recovery/pending.js";
 import {
   trackDeferredRecovery,
   type DeferredRecoveryWork,
@@ -162,13 +163,14 @@ export type RunOptions = {
   readonly routeGate?: RouteGate;
   /**
    * Cross-run pending-recovery exclusion for every fixture in the run.
-   * Defaults to "markers" — `session()` refuses while any deferred
-   * recovery claim on the route is unreconciled, failing closed when the
-   * marker store is unreachable. "external" delegates that exclusion to
-   * an outside admission mechanism (the managed fake's signed grant);
-   * internal use only.
+   * By default `session()` refuses while any deferred recovery claim on
+   * the route is unreconciled, failing closed when the marker store is
+   * unreachable or unwritable. `EXTERNAL_ADMISSION` delegates that
+   * exclusion to an outside mechanism that actually assumed admission —
+   * minted only after a verified external admission (managed fake grant);
+   * not settable by a normal run (issue #192).
    */
-  readonly pendingRecovery?: "markers" | "external";
+  readonly pendingRecoveryDelegation?: typeof EXTERNAL_ADMISSION;
   /**
    * Independent readback source for `context.readback` (#183): target state
    * acquired outside the operation's send path. A source object is shared
@@ -580,9 +582,9 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
       onLaunchSettled: settlePendingRecovery,
       runId,
       routeGate,
-      ...(options.pendingRecovery === undefined
+      ...(options.pendingRecoveryDelegation === undefined
         ? {}
-        : { pendingRecovery: options.pendingRecovery }),
+        : { pendingRecoveryDelegation: options.pendingRecoveryDelegation }),
       callerWaitAtMs,
       receiptAtMs: () => receiptMark.atMs,
       ...(options.readback === undefined ? {} : { readback: options.readback }),
@@ -805,8 +807,8 @@ type OneTestOptions = {
   runId: string;
   /** Debug-route gate shared by every fixture in the run. */
   routeGate: RouteGate;
-  /** Cross-run pending-recovery exclusion mode; see RunOptions. */
-  pendingRecovery?: "markers" | "external" | undefined;
+  /** Cross-run pending-recovery delegation; see RunOptions. */
+  pendingRecoveryDelegation?: typeof EXTERNAL_ADMISSION | undefined;
   /** Independent readback source (or per-session factory) for `context.readback`. */
   readback?: IndependentReadbackSource | ReadbackSourceFactory;
   /** Reads the run's actual receipt stamp; see `receiptMark` in runSuite. */
@@ -853,9 +855,9 @@ async function runOne(
       ? {}
       : { hostEnv: options.hostEnv }),
     routeGate: options.routeGate,
-    ...(options.pendingRecovery === undefined
+    ...(options.pendingRecoveryDelegation === undefined
       ? {}
-      : { pendingRecovery: options.pendingRecovery }),
+      : { pendingRecoveryDelegation: options.pendingRecoveryDelegation }),
   };
   const fixture = new TestFixture(testInfo, fixtureOptions);
   const testId = declaration.id.replace(/[^a-zA-Z0-9._-]+/g, "-");

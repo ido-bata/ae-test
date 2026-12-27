@@ -20,7 +20,10 @@ import {
   ROUTE_RUNNER_FAKE_HOST,
   ROUTE_RUNNER_REAL_HOST,
 } from "./admission/route-gate.js";
-import { pendingRecoveryReason } from "./recovery/pending.js";
+import {
+  EXTERNAL_ADMISSION,
+  pendingRecoveryReason,
+} from "./recovery/pending.js";
 import {
   FAKE_TRANSPORT_KIND,
   REAL_TRANSPORT_KIND,
@@ -131,14 +134,16 @@ export type FixtureOptions = {
    */
   readonly routeGate?: RouteGate;
   /**
-   * Cross-run pending-recovery exclusion (issues #189/#192). "markers"
-   * (default) refuses `session()` while any deferred-recovery claim on the
-   * route is unreconciled — fail-closed when the marker store is
-   * unreachable. "external" delegates that exclusion to an admission
-   * mechanism outside the marker store (the managed fake's signed grant);
-   * used only where the marker store is provably unreadable.
+   * Cross-run pending-recovery exclusion (issues #189/#192). By default
+   * `session()` refuses while any deferred-recovery claim on the route is
+   * unreconciled — fail-closed when the marker store is unreachable or
+   * cannot accept a future claim. Passing `EXTERNAL_ADMISSION` delegates
+   * that exclusion to an external mechanism that actually assumed
+   * admission responsibility (the managed fake's verified grant); the
+   * symbol cannot be minted by a normal run, so self-declaration cannot
+   * bypass the check.
    */
-  readonly pendingRecovery?: "markers" | "external";
+  readonly pendingRecoveryDelegation?: typeof EXTERNAL_ADMISSION;
 };
 
 export class TestFixture {
@@ -229,11 +234,12 @@ export class TestFixture {
       this.#routeGate.admit(this.#routeId);
       // A deferred recovery from an earlier run still owns this route
       // until it records an outcome — unreconciled means zero launches,
-      // in this process or any other (issue #189). Runs whose admission
-      // is delegated to an external mechanism (managed fake grant) skip
-      // the marker check; everyone else fails closed when the store
-      // cannot be read (issue #192).
-      if (this.#options.pendingRecovery !== "external") {
+      // in this process or any other (issue #189). Only a caller holding
+      // the EXTERNAL_ADMISSION capability — minted after an external
+      // admission actually completed — skips the marker check; everyone
+      // else fails closed when the store cannot be read or written
+      // (issue #192).
+      if (this.#options.pendingRecoveryDelegation !== EXTERNAL_ADMISSION) {
         const pending = pendingRecoveryReason(this.#routeId);
         if (pending !== undefined) {
           throw new RouteAdmissionError(this.#routeId, pending);

@@ -9,7 +9,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -980,6 +980,63 @@ test("hangs", async () => { await globalThis.__gate3; });
     const admitted = await run(
       options(fileA, { resultsDir: admittedDir }),
     );
+    expect(admitted.results[0]?.status).toBe("passed");
+  });
+
+  it("refuses a run that forges external admission while a claim is unreconciled", async () => {
+    const file = writeSpec(
+      "forge-admission.spec.ts",
+      `test("first", async ({ ae }) => { await ae.version(); });`,
+    );
+    // Leave an unreconciled claim on the route.
+    await run(
+      options(file, {
+        transport: new NeverLaunchTransport(),
+        deadline: deadlineIn(1_600, 2_400, 3_400),
+        teardownTimeoutMs: 50,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    const record = await awaitRecoveryRecord(8_000);
+    expect(record.outcome).toBe("quarantined");
+
+    // A self-declared delegation value is not the capability: only the
+    // symbol minted after a verified external admission skips the check.
+    const forgedDir = mkdtempSync(join(tmpdir(), "ae-test-forged-"));
+    extraDirs.push(forgedDir);
+    const forgedTransport = new CountingLaunchTransport();
+    const forged = await run({
+      ...options(file, { transport: forgedTransport, resultsDir: forgedDir }),
+      pendingRecoveryDelegation: Symbol("forged") as never,
+    });
+    expect(forgedTransport.launches).toBe(0);
+    expect(forged.results[0]?.failure?.name).toBe("RouteAdmissionError");
+  });
+
+  it("refuses before launch when the marker store cannot accept a claim", async () => {
+    const file = writeSpec(
+      "unwritable-store.spec.ts",
+      `test("first", async ({ ae }) => { await ae.version(); });`,
+    );
+    // Readable but unwritable: a deferred recovery could not leave a
+    // cross-process hold, so admission fails before any launch (issue #192).
+    chmodSync(pendingDir, 0o555);
+    try {
+      const transport = new CountingLaunchTransport();
+      const summary = await run(options(file, { transport }));
+      expect(transport.launches).toBe(0);
+      expect(summary.results[0]?.failure?.name).toBe("RouteAdmissionError");
+      expect(summary.results[0]?.failure?.admission?.reason).toMatch(
+        /not writable/,
+      );
+    } finally {
+      chmodSync(pendingDir, 0o755);
+    }
+    // Restored store: the same run admits and passes — normal control.
+    const admittedDir = mkdtempSync(join(tmpdir(), "ae-test-store-ok-"));
+    extraDirs.push(admittedDir);
+    const admitted = await run(options(file, { resultsDir: admittedDir }));
     expect(admitted.results[0]?.status).toBe("passed");
   });
 });

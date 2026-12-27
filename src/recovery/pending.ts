@@ -106,6 +106,17 @@ function newClaimId(): string {
 }
 
 /**
+ * Capability token for delegating pending-recovery admission to an
+ * external mechanism (issue #192). Only code that actually completed an
+ * external admission — today the managed fake's verified grant — may hold
+ * it; a normal `run()` or direct fixture cannot mint the symbol, so
+ * self-declaration cannot bypass the marker check.
+ */
+export const EXTERNAL_ADMISSION: unique symbol = Symbol(
+  "ae-test.external-admission",
+);
+
+/**
  * Registers one recovery generation as owning `routeId`. Called when the
  * tracker starts; best-effort — a marker that cannot be written must not
  * break the recovery it describes, so a failed claim returns undefined
@@ -137,6 +148,67 @@ function readMarkerRecord(path: string): MarkerRecord | undefined {
     return record;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * The only record shape valid inside a route's claim directory: schema v2,
+ * this route, and a claimId equal to the marker's own filename. Anything
+ * else — unknown schema, missing/mismatched claimId, foreign route — is
+ * corrupt or forged and must refuse admission (issue #192).
+ */
+function validClaimRecord(
+  record: MarkerRecord | undefined,
+  routeId: string,
+  claimId: string,
+): record is MarkerRecord {
+  return (
+    record !== undefined &&
+    record.schema === "ae-test.pending-recovery/v2" &&
+    record.routeId === routeId &&
+    record.claimId === claimId
+  );
+}
+
+/** The only record shape valid at the pre-#192 legacy file path: schema v1. */
+function validLegacyRecord(
+  record: MarkerRecord | undefined,
+  routeId: string,
+): record is MarkerRecord {
+  return (
+    record !== undefined &&
+    record.schema === "ae-test.pending-recovery/v1" &&
+    record.routeId === routeId
+  );
+}
+
+/**
+ * Proves the marker store can accept a future claim ON THIS ROUTE: the
+ * route's claim directory can be created and a probe file written and
+ * removed inside it — the same path `claimPendingRecovery` uses.
+ * Admission requires this: a store that reads but cannot write would
+ * leave a deferred recovery with no cross-process hold, so the run is
+ * refused before launch rather than after (issue #192). The probe name
+ * carries no `.json` suffix, so the claim scanner never sees it.
+ */
+function storeWritableReason(routeId: string): string | undefined {
+  try {
+    const dir = routeDir(routeId);
+    mkdirSync(dir, { recursive: true });
+    const probe = join(
+      dir,
+      `.probe-${process.pid.toString(36)}-${randomBytes(4).toString("hex")}`,
+    );
+    writeFileSync(probe, "", "utf-8");
+    rmSync(probe, { force: true });
+    return undefined;
+  } catch {
+    return (
+      `deferred-recovery marker store is not writable for route ` +
+      `"${routeId}"; a deferred recovery could not establish ` +
+      `cross-process exclusion — verify closure and restore the store ` +
+      `before re-admission`
+    );
   }
 }
 
@@ -236,10 +308,12 @@ export function pendingRecoveryReason(routeId: string): string | undefined {
       }
       const path = join(dir, name);
       const record = readMarkerRecord(path);
-      if (record === undefined || record.routeId !== routeId) {
+      const claimId = name.slice(0, -".json".length);
+      if (!validClaimRecord(record, routeId, claimId)) {
         return (
-          `route "${routeId}": deferred-recovery marker is unreadable or ` +
-          `foreign (${path}); verify closure and remove it before re-admission`
+          `route "${routeId}": deferred-recovery marker is unreadable, ` +
+          `corrupt, or foreign (${path}); verify closure and remove it ` +
+          `before re-admission`
         );
       }
       const reason = describeRecord(record, path);
@@ -248,14 +322,16 @@ export function pendingRecoveryReason(routeId: string): string | undefined {
       }
     }
     // Legacy single-file layout (pre-#192): still honoured so a stale
-    // marker keeps refusing admission.
+    // marker keeps refusing admission. Only the v1 shape is valid here —
+    // a v2 claim record at this path is corrupt.
     const legacy = legacyMarkerPath(routeId);
     if (existsSync(legacy)) {
       const record = readMarkerRecord(legacy);
-      if (record === undefined || record.routeId !== routeId) {
+      if (!validLegacyRecord(record, routeId)) {
         return (
-          `route "${routeId}": deferred-recovery marker is unreadable or ` +
-          `foreign (${legacy}); verify closure and remove it before re-admission`
+          `route "${routeId}": deferred-recovery marker is unreadable, ` +
+          `corrupt, or foreign (${legacy}); verify closure and remove it ` +
+          `before re-admission`
         );
       }
       const reason = describeRecord(record, legacy);
@@ -263,7 +339,11 @@ export function pendingRecoveryReason(routeId: string): string | undefined {
         return `route "${routeId}": ${reason}`;
       }
     }
-    return undefined;
+    // No unreconciled claim — but admission also requires that a future
+    // deferred recovery CAN write its claim. A store that reads yet
+    // cannot write would leave the next recovery without cross-process
+    // exclusion, so refuse before launch (issue #192).
+    return storeWritableReason(routeId);
   } catch {
     return storeReason(routeId);
   }

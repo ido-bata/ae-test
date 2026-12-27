@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { join } from "node:path";
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
 import type { RunOptions, runSuite } from "../runner.js";
+import { EXTERNAL_ADMISSION } from "../recovery/pending.js";
 
 export const fixedSpec = "ae-test:managed-fake/v1";
 const channel = "ae-a8n.managed-fake/v1";
@@ -75,11 +76,13 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
   const suite = execute({
     files: [], resultsDir, transport, timeoutMs: left(), signal: controller.signal,
     // The managed child's session admission is the signed grant consumed
-    // above — single-use, parent-supervised, deadline-bound — not the
-    // tmpdir marker store, which `node --permission` makes unreadable.
-    // Pending-recovery markers are still claimed for other runs to see;
-    // only this child's own admission check is delegated (issue #192).
-    pendingRecovery: "external",
+    // and verified above — single-use, parent-supervised, deadline-bound —
+    // not the tmpdir marker store, which `node --permission` makes
+    // unreadable. EXTERNAL_ADMISSION is minted here, after that verification
+    // actually completed, so only this admitted path may delegate; a normal
+    // run cannot produce the symbol (issue #192). Pending-recovery markers
+    // are still claimed for other runs to see.
+    pendingRecoveryDelegation: EXTERNAL_ADMISSION,
     deadline: {
       callerDeadlineMs: started + tMs,
       stopDeadlineMs: started + tMs,
