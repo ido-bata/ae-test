@@ -113,6 +113,50 @@ function deadlineIn(callerMs: number, stopMs: number, recoveryMs: number): RunDe
   };
 }
 
+type RecoveryRecord = {
+  outcome?: string;
+  returnedAtMs?: number;
+  finishedAtMs?: number;
+  deadlines?: {
+    callerDeadlineMs?: number;
+    stopDeadlineMs?: number;
+    recoveryDeadlineMs?: number;
+  };
+  events?: { atMs: number; kind: string; detail?: string }[];
+};
+
+function recoveryFiles(dir: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...recoveryFiles(path));
+    } else if (entry.name === "recovery.json") {
+      found.push(path);
+    }
+  }
+  return found;
+}
+
+/**
+ * The deferred-recovery tracker writes `recovery.json` after `run()` has
+ * already returned (issue #189): poll for it instead of expecting the
+ * report itself to change.
+ */
+async function awaitRecoveryRecord(timeoutMs = 10_000): Promise<RecoveryRecord> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const files = recoveryFiles(resultsDir);
+    if (files.length > 0) {
+      return JSON.parse(readFileSync(files[0] as string, "utf-8")) as RecoveryRecord;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("recovery.json was not written");
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+  }
+}
+
 /** session launch never answers; the runner must bound the wait itself. */
 class NeverLaunchTransport extends FakeAfterEffectsTransport {
   launches = 0;
@@ -327,7 +371,7 @@ describe("a launch that outlives the run deadline", () => {
     expect(summary.results[0]?.failure?.recovery).toBeUndefined();
   });
 
-  it("returns a typed unrecovered failure inside the recovery deadline", async () => {
+  it("returns a typed pending failure at the caller deadline, then quarantines in recovery", async () => {
     const file = writeSpec(
       "unresolved-launch.spec.ts",
       `
@@ -350,24 +394,41 @@ test("second", async ({ ae }) => { await ae.version(); });
     );
     const elapsedMs = monotonicNowMs() - began;
 
-    expect(elapsedMs).toBeLessThan(6_000);
+    // The caller gets its typed result inside its own deadline — before the
+    // recovery deadline, not after waiting for launch settlement (issue
+    // #189). The launch itself is still in flight and stays owned.
+    expect(elapsedMs).toBeLessThan(3_400);
     expect(transport.launches).toBe(1);
     expect(transport.closed).toBe(false);
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
-        name: "LaunchUnresolvedError",
+        name: "RunDeadlineError",
         phase: "launch",
-        recovery: { delivery: "unknown", state: "unrecovered", reentry: "blocked" },
+        recovery: {
+          delivery: "unknown",
+          state: "unrecovered",
+          reentry: "blocked",
+          pending: true,
+        },
       },
-      cleanup: { status: "failed", name: "LaunchUnresolvedError" },
     });
     expect(summary.results[1]).toMatchObject({ status: "blocked" });
-    expect(summary.results[1]?.blockedReason).toMatch(/deadline|interrupted|clean up|session/i);
     expect(exitCodeFor(summary)).toBe(1);
+
+    // The returned report is final: the same run generation keeps the
+    // launch until the recovery deadline, then quarantines it — the
+    // outcome lands in recovery.json, never by rewriting report.json.
+    const record = await awaitRecoveryRecord();
+    expect(record.outcome).toBe("quarantined");
+    expect(record.events?.map((event) => event.kind)).toContain("launch-unresolved");
+    expect(record.deadlines?.recoveryDeadlineMs).toBeGreaterThan(
+      record.deadlines?.callerDeadlineMs ?? 0,
+    );
+    expect(transport.closed).toBe(false);
   });
 
-  it("recovers a launch that settles after the caller deadline but inside recovery", async () => {
+  it("returns at the caller deadline and recovers a launch that settles inside recovery", async () => {
     const file = writeSpec(
       "delayed-launch.spec.ts",
       `
@@ -398,20 +459,36 @@ test("second", async ({ ae }) => { await ae.version(); });
     }
     transport.release();
     const summary = await pending;
+    const returnedAtMs = monotonicNowMs();
 
-    expect(transport.launches).toBe(1);
-    expect(transport.closed).toBe(true);
+    // run() did not wait for the late settlement: the typed result returned
+    // inside the recovery window with recovery marked pending (issue #189).
+    expect(returnedAtMs).toBeLessThan(deadline.recoveryDeadlineMs);
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
         name: "RunDeadlineError",
         phase: "launch",
-        recovery: { delivery: "confirmed", state: "recovered", reentry: "blocked" },
+        recovery: {
+          delivery: "unknown",
+          state: "unrecovered",
+          reentry: "blocked",
+          pending: true,
+        },
       },
-      cleanup: { status: "ok", quit: true },
-      session: { launched: true },
     });
     expect(summary.results[1]).toMatchObject({ status: "blocked" });
+
+    // The deferred tracker settled the launch, tore the session down, and
+    // recorded the outcome — on the same monotonic clock, after the return.
+    const record = await awaitRecoveryRecord();
+    expect(record.outcome).toBe("recovered");
+    expect(record.returnedAtMs).toBeLessThanOrEqual(record.events?.[0]?.atMs ?? 0);
+    expect(record.events?.map((event) => event.kind)).toEqual(
+      expect.arrayContaining(["launch-settled", "teardown"]),
+    );
+    expect(transport.launches).toBe(1);
+    expect(transport.closed).toBe(true);
   });
 
   it("launches nothing when the caller deadline already expired", async () => {
@@ -447,7 +524,7 @@ test("second", async ({ ae }) => { await ae.version(); });
     expect(summary.results[1]).toMatchObject({ status: "blocked" });
   });
 
-  it("caps the post-timeout body drain at the stop deadline", async () => {
+  it("returns at the caller deadline and lets the tracker drain to the stop deadline", async () => {
     const file = writeSpec(
       "deadline-body.spec.ts",
       `
@@ -463,7 +540,7 @@ test("hangs", async () => { await globalThis.__gate3; });
     const summary = await run(
       options(file, {
         transport,
-        deadline: deadlineIn(2_500, 2_800, 4_000),
+        deadline: deadlineIn(2_000, 3_000, 5_000),
         timeoutMs: 30_000,
         drainTimeoutMs: 30_000,
         teardownTimeoutMs: 200,
@@ -471,17 +548,31 @@ test("hangs", async () => { await globalThis.__gate3; });
     );
     const elapsedMs = monotonicNowMs() - began;
 
-    expect(elapsedMs).toBeLessThan(6_000);
+    // The caller deadline stops the wait — not the drain: run() returns
+    // before the stop deadline while the body is still in flight, and the
+    // deferred tracker owns the drain + teardown (issue #189).
+    expect(elapsedMs).toBeLessThan(2_900);
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
         name: "RunDeadlineError",
         phase: "body",
         bodyStillRunning: true,
-        recovery: { delivery: "unknown", state: "recovered", reentry: "blocked" },
+        recovery: {
+          delivery: "unknown",
+          state: "unrecovered",
+          reentry: "blocked",
+          pending: true,
+        },
       },
-      cleanup: { status: "ok", quit: true },
     });
+
+    const record = await awaitRecoveryRecord();
+    expect(record.outcome).toBe("recovered");
+    expect(record.events?.map((event) => event.kind)).toEqual(
+      expect.arrayContaining(["body-still-running", "teardown"]),
+    );
+    expect(transport.closed).toBe(true);
     release();
   });
 });
