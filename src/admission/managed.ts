@@ -74,6 +74,12 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
   }, { once: true }));
   const suite = execute({
     files: [], resultsDir, transport, timeoutMs: left(), signal: controller.signal,
+    // The managed child's session admission is the signed grant consumed
+    // above — single-use, parent-supervised, deadline-bound — not the
+    // tmpdir marker store, which `node --permission` makes unreadable.
+    // Pending-recovery markers are still claimed for other runs to see;
+    // only this child's own admission check is delegated (issue #192).
+    pendingRecovery: "external",
     deadline: {
       callerDeadlineMs: started + tMs,
       stopDeadlineMs: started + tMs,

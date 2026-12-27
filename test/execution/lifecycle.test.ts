@@ -869,6 +869,115 @@ test("hangs", async () => { await globalThis.__gate3; });
       /unreconciled deferred recovery/,
     );
   });
+
+  it("keeps the route refused until every concurrent recovery generation reconciles", async () => {
+    // Two runs admitted before either tracker claims defer recovery on the
+    // same route at the same time (issue #192). Each generation owns its
+    // own marker: the first `recovered` settle must not release the route
+    // while the second generation is still unreconciled.
+    const fileA = writeSpec(
+      "gen-a.spec.ts",
+      `test("first", async ({ ae }) => { await ae.version(); });`,
+    );
+    const fileB = writeSpec(
+      "gen-b.spec.ts",
+      `test("first", async ({ ae }) => { await ae.version(); });`,
+    );
+    const transportA = new GatedLaunchTransport();
+    const transportB = new GatedLaunchTransport();
+    const dirA = mkdtempSync(join(tmpdir(), "ae-test-gen-a-"));
+    const dirB = mkdtempSync(join(tmpdir(), "ae-test-gen-b-"));
+    extraDirs.push(dirA, dirB);
+    const deadlineA = deadlineIn(2_000, 2_400, 10_000);
+    const deadlineB = deadlineIn(2_000, 2_400, 10_000);
+
+    const runA = run(
+      options(fileA, {
+        transport: transportA,
+        resultsDir: dirA,
+        deadline: deadlineA,
+        teardownTimeoutMs: 200,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    for (let i = 0; i < 500 && transportA.launches === 0; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(transportA.launches).toBe(1);
+    // B is admitted while A's recovery has not yet claimed the route.
+    const runB = run(
+      options(fileB, {
+        transport: transportB,
+        resultsDir: dirB,
+        deadline: deadlineB,
+        teardownTimeoutMs: 200,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    for (let i = 0; i < 500 && transportB.launches === 0; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(transportB.launches).toBe(1);
+
+    const [summaryA, summaryB] = await Promise.all([runA, runB]);
+    expect(summaryA.results[0]?.failure?.recovery?.pending).toBe(true);
+    expect(summaryB.results[0]?.failure?.recovery?.pending).toBe(true);
+
+    const markerDir = join(pendingDir, "runner-fake-host");
+    const markerCount = (): number =>
+      existsSync(markerDir)
+        ? readdirSync(markerDir).filter((name) => name.endsWith(".json"))
+            .length
+        : 0;
+    for (let i = 0; i < 500 && markerCount() < 2; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(markerCount()).toBe(2);
+
+    // Both generations in flight: a third run on the route is refused.
+    const blockedDir = mkdtempSync(join(tmpdir(), "ae-test-gen-blocked-"));
+    extraDirs.push(blockedDir);
+    const blockedTransport = new CountingLaunchTransport();
+    const blocked = await run(
+      options(fileA, { transport: blockedTransport, resultsDir: blockedDir }),
+    );
+    expect(blockedTransport.launches).toBe(0);
+    expect(blocked.results[0]?.failure?.name).toBe("RouteAdmissionError");
+
+    // A recovers first; B is still unreconciled, so the route stays
+    // refused — the settle order cannot reopen admission early (#192).
+    transportA.release();
+    for (let i = 0; i < 500 && markerCount() !== 1; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(markerCount()).toBe(1);
+    const stillBlockedDir = mkdtempSync(join(tmpdir(), "ae-test-gen-blocked2-"));
+    extraDirs.push(stillBlockedDir);
+    const stillBlockedTransport = new CountingLaunchTransport();
+    const stillBlocked = await run(
+      options(fileA, {
+        transport: stillBlockedTransport,
+        resultsDir: stillBlockedDir,
+      }),
+    );
+    expect(stillBlockedTransport.launches).toBe(0);
+    expect(stillBlocked.results[0]?.failure?.name).toBe("RouteAdmissionError");
+
+    // B recovers last; only now is the route released.
+    transportB.release();
+    for (let i = 0; i < 500 && markerCount() !== 0; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(markerCount()).toBe(0);
+    const admittedDir = mkdtempSync(join(tmpdir(), "ae-test-gen-admitted-"));
+    extraDirs.push(admittedDir);
+    const admitted = await run(
+      options(fileA, { resultsDir: admittedDir }),
+    );
+    expect(admitted.results[0]?.status).toBe("passed");
+  });
 });
 
 describe("a spec that fails to load", () => {

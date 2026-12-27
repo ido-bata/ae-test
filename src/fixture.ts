@@ -130,6 +130,15 @@ export type FixtureOptions = {
    * residual closure quarantines every later session in the run.
    */
   readonly routeGate?: RouteGate;
+  /**
+   * Cross-run pending-recovery exclusion (issues #189/#192). "markers"
+   * (default) refuses `session()` while any deferred-recovery claim on the
+   * route is unreconciled — fail-closed when the marker store is
+   * unreachable. "external" delegates that exclusion to an admission
+   * mechanism outside the marker store (the managed fake's signed grant);
+   * used only where the marker store is provably unreadable.
+   */
+  readonly pendingRecovery?: "markers" | "external";
 };
 
 export class TestFixture {
@@ -220,10 +229,15 @@ export class TestFixture {
       this.#routeGate.admit(this.#routeId);
       // A deferred recovery from an earlier run still owns this route
       // until it records an outcome — unreconciled means zero launches,
-      // in this process or any other (issue #189).
-      const pending = pendingRecoveryReason(this.#routeId);
-      if (pending !== undefined) {
-        throw new RouteAdmissionError(this.#routeId, pending);
+      // in this process or any other (issue #189). Runs whose admission
+      // is delegated to an external mechanism (managed fake grant) skip
+      // the marker check; everyone else fails closed when the store
+      // cannot be read (issue #192).
+      if (this.#options.pendingRecovery !== "external") {
+        const pending = pendingRecoveryReason(this.#routeId);
+        if (pending !== undefined) {
+          throw new RouteAdmissionError(this.#routeId, pending);
+        }
       }
       const session = await AfterEffects.launch({
         sessionRoot: this.#info.outputDir,
