@@ -147,10 +147,17 @@ export type { ExecutionRoute, RouteAdmission, RouteQualification, RouteRecord } 
 
 export type {
   Artifact,
+  CompCreationVerdict,
   ConformanceExpectation,
+  CreateCompReadback,
   FailureRecovery,
   Fixture,
   FixtureDigest,
+  IndependentReadbackSource,
+  ReadbackContext,
+  ReadbackRecord,
+  ReadbackSnapshot,
+  ReadbackSourceFactory,
   RenderedFrame,
   RunSummary,
   SessionFacts,

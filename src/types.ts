@@ -5,7 +5,15 @@
  * argument, destructured at the call site, no global state to import.
  */
 
-import type { AfterEffects, RenderedFrame, TraceEvent } from "@ido-bata/ae-a8n";
+import type {
+  AfterEffects,
+  Comp,
+  CompInfo,
+  CreateCompOptions,
+  Project,
+  RenderedFrame,
+  TraceEvent,
+} from "@ido-bata/ae-a8n";
 
 import type { BudgetSnapshot, ContinuationDecision } from "./circuit-breaker.js";
 import type { AsyncExpectation, Expectation, RenderedFrameExpectation } from "./expectations/expect.js";
@@ -69,7 +77,7 @@ export type Artifact = {
   readonly path: string;
   readonly bytes: number;
   /** How the artifact ended up in the results directory. */
-  readonly kind: "render" | "trace" | "attachment" | "diff";
+  readonly kind: "render" | "trace" | "attachment" | "diff" | "readback";
 };
 
 export type TestInfo = {
@@ -88,6 +96,124 @@ export type Fixture = {
   readonly projectsDir: string;
   /** Write a file into this test's output directory and get an artifact back. */
   attach(name: string, contents: string | Uint8Array): Promise<Artifact>;
+};
+
+/**
+ * Target state an `IndependentReadbackSource` acquired on its own. `epoch`
+ * is the generation the observation belongs to; `null` means the source
+ * cannot say, which can never produce a "confirmed" verdict — a snapshot
+ * that cannot be tied to the operation's generation might be stale.
+ * `comps` is ae-a8n's `CompInfo` shape: the fields a `project.createComp`
+ * reconciliation needs, acquired without the operation's send path.
+ */
+export type ReadbackSnapshot = {
+  readonly epoch: string | null;
+  readonly comps: readonly CompInfo[];
+};
+
+/**
+ * A source of host target state that does not share the operation's send
+ * path. Re-reading through the same bridge (`transport.invoke` → host
+ * script → result file) is not independent evidence; a source that only
+ * echoes what the operation itself reported proves nothing. When no source
+ * is configured the verdict is "unproven", never "confirmed".
+ */
+export type IndependentReadbackSource = {
+  /** Stable identifier recorded with every verdict. */
+  readonly kind: string;
+  /**
+   * Acquire the current target state, or `undefined` when it cannot be
+   * acquired right now. A throwing source is treated as unavailable.
+   */
+  snapshot(): Promise<ReadbackSnapshot | undefined>;
+};
+
+/**
+ * Builds the run's readback source once the session exists. A factory is
+ * how a source reaches the host it must observe independently of the
+ * operation's send path — e.g. closing over the injected transport's own
+ * application model rather than `session.call`.
+ */
+export type ReadbackSourceFactory = (session: AfterEffects) => IndependentReadbackSource;
+
+/**
+ * The runner's judgment of one `project.createComp` against independent
+ * before/after observations. `verdict` is the delivery certainty of the
+ * mutation itself — it never upgrades the operation's own result: an
+ * operation that timed out stays timed-out (UNKNOWN) even when the
+ * readback proves the comp landed, and nothing is ever re-sent.
+ *
+ * - `confirmed`: exactly one comp with the expected name and properties
+ *   exists after the operation, did not exist before, and every snapshot
+ *   and the operation trace event share one generation.
+ * - `refuted`: the independent state proves the intended mutation is not
+ *   there — the comp is absent, its properties differ, or a same-named
+ *   comp already existed (the observed comp cannot be this operation's).
+ * - `unproven`: the evidence needed for either answer is missing or
+ *   ambiguous — no source, no snapshot, an unverifiable or changed
+ *   generation, an untraced operation, or duplicate same-named comps.
+ */
+export type CompCreationVerdict = {
+  readonly verdict: "confirmed" | "refuted" | "unproven";
+  /** Stable machine-readable reason, e.g. `comp-created`, `duplicates`. */
+  readonly reason: string;
+  /** What the operation itself reported: ok, error, or untraced. */
+  readonly operation: "ok" | "error" | "untraced";
+  /** Bridge request id of the traced operation, when one was recorded. */
+  readonly requestId: string | null;
+  /** Generation the verdict was judged in, when it could be established. */
+  readonly epoch: string | null;
+  readonly beforeCount: number;
+  readonly afterCount: number;
+  /** Comps named as the target after the operation. */
+  readonly matched: number;
+  /** Same-named comps beyond the first — ambiguity, never success. */
+  readonly duplicates: number;
+};
+
+/** What `readback.createComp` returns: the operation's outcome, verbatim. */
+export type CreateCompReadback = {
+  readonly operation:
+    | { readonly status: "ok"; readonly comp: Comp }
+    | {
+        readonly status: "error";
+        readonly name: string;
+        readonly message: string;
+      };
+  readonly verdict: CompCreationVerdict;
+};
+
+/**
+ * The evidence payload written as a `readback` artifact: the verdict plus
+ * what it was judged against — the configured source, the requested
+ * options, and the operation's own outcome (a timeout stays a timeout;
+ * the verdict never rewrites it).
+ */
+export type ReadbackRecord = {
+  readonly verdict: CompCreationVerdict;
+  /** `IndependentReadbackSource.kind`, or null when none was configured. */
+  readonly source: string | null;
+  readonly expected: CreateCompOptions;
+  readonly operation:
+    | { readonly status: "ok" }
+    | { readonly status: "error"; readonly name: string; readonly message: string };
+};
+
+/**
+ * Independent readback helpers bound to this test's session. Every call
+ * acquires target state through the run's configured
+ * `IndependentReadbackSource` — never through the operation's own send
+ * path — and records the verdict as a `readback` artifact.
+ */
+export type ReadbackContext = {
+  /**
+   * `project.createComp` with independent verification: snapshots the
+   * target before and after the real call, correlates the operation's
+   * trace event (request id, epoch), and judges the before/after diff.
+   * The operation's own outcome is returned verbatim — a timeout stays a
+   * timeout — and the verdict is evidence about delivery, not a resend.
+   */
+  createComp(project: Project, options: CreateCompOptions): Promise<CreateCompReadback>;
 };
 
 export type TestContext = {
@@ -134,6 +260,12 @@ export type TestContext = {
    * the recorded oracle, never a DOM-side shortcut.
    */
   expectTimeline(timeline: TimelineExpectationTarget): TimelineExpectation;
+  /**
+   * Independent readback (#183): verifies a mutation against target state
+   * acquired outside the operation's send path. The operation's own
+   * outcome is preserved verbatim; the verdict is delivery evidence.
+   */
+  readonly readback: ReadbackContext;
   /**
    * Assertions, provided per test like every other fixture. Taking it from the
    * context rather than importing it keeps a spec free of module-level state,
@@ -281,6 +413,13 @@ export type TestResult = {
   readonly capabilities: readonly string[];
   /** Conformance claim this test was allowed to make. */
   readonly conformance?: ConformanceExpectation;
+  /**
+   * Independent readback verdicts this test produced (#183), in order.
+   * Absent when the test ran no verified operation — or when no
+   * `IndependentReadbackSource` was configured, in which case verdicts
+   * are "unproven" rather than missing.
+   */
+  readonly readbacks?: readonly CompCreationVerdict[];
 } & TestResultExtras;
 
 export type RunSummary = {

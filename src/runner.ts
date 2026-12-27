@@ -47,6 +47,7 @@ import { fixedSpec, runManaged } from "./admission/managed.js";
 import { DEFAULT_TIMEOUT_MS, clearRegistry, projectRelative, setDeclaringFile } from "./registry.js";
 import { InputExpectation } from "./expectations/input-expect.js";
 import { TimelineExpectation } from "./expectations/timeline-expect.js";
+import { createReadbackContext } from "./expectations/readback.js";
 import { SnapshotStore } from "./reporting/snapshot.js";
 import {
   FAKE_TRANSPORT_KIND,
@@ -54,6 +55,8 @@ import {
   type Artifact,
   type CleanupOutcome,
   type FailureRecovery,
+  type IndependentReadbackSource,
+  type ReadbackSourceFactory,
   type RunSummary,
   type SessionFacts,
   type TestContext,
@@ -164,6 +167,14 @@ export type RunOptions = {
    * shipped `.config/debug-routes.json` record; tests inject a fixture record.
    */
   readonly routeGate?: RouteGate;
+  /**
+   * Independent readback source for `context.readback` (#183): target state
+   * acquired outside the operation's send path. A source object is shared
+   * by every test; a factory is invoked once per launched session so the
+   * source can close over that session's host. Without one, readback
+   * verdicts are "unproven", never "confirmed".
+   */
+  readonly readback?: IndependentReadbackSource | ReadbackSourceFactory;
 };
 
 /**
@@ -532,6 +543,7 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
       onLaunchSettled: settlePendingRecovery,
       runId,
       routeGate,
+      ...(options.readback === undefined ? {} : { readback: options.readback }),
     });
     const damage = envDamageInput(result);
     let finalResult = result;
@@ -738,6 +750,8 @@ type OneTestOptions = {
   runId: string;
   /** Debug-route gate shared by every fixture in the run. */
   routeGate: RouteGate;
+  /** Independent readback source (or per-session factory) for `context.readback`. */
+  readback?: IndependentReadbackSource | ReadbackSourceFactory;
 };
 
 async function runOne(
@@ -869,6 +883,12 @@ async function runOne(
         `panel-captures/capture-${String(++captureSequence).padStart(3, "0")}.json`,
         `${JSON.stringify(provenance, null, 2)}\n`,
       );
+    // The readback source is bound once per session: a factory closes over
+    // the launched session so it can observe the host on its own channel.
+    const readbackSource =
+      typeof options.readback === "function"
+        ? options.readback(session)
+        : options.readback;
     const context: TestContext = {
       ae: guardSession(session, () => fixture.revoked),
       fixture: fixture.fixture,
@@ -912,6 +932,15 @@ async function runOne(
         }
         return guardContext(new TimelineExpectation(timeline), () => fixture.revoked);
       },
+      readback: guardContext(
+        createReadbackContext({
+          session,
+          source: readbackSource,
+          isRevoked: () => fixture.revoked,
+          record: (record) => fixture.recordReadback(record),
+        }),
+        () => fixture.revoked,
+      ),
       expect,
     };
     // A test's own budget wins; otherwise the run's; otherwise the default.
@@ -1086,6 +1115,9 @@ async function runOne(
     ...(declaration.conformance === undefined
       ? {}
       : { conformance: declaration.conformance }),
+    ...(fixture.readbackVerdicts().length === 0
+      ? {}
+      : { readbacks: fixture.readbackVerdicts() }),
   };
 }
 
