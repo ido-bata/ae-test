@@ -23,7 +23,7 @@ import {
   type AeTestConfig,
 } from "./config.js";
 import { exitCodeFor, formatRun } from "./reporting/report.js";
-import { run, type RunOptions } from "./runner.js";
+import { monotonicNowMs, run, type RunDeadline, type RunOptions } from "./runner.js";
 
 const USAGE = `ae-test [files...|--spec <glob>...] [options]
 
@@ -45,6 +45,14 @@ Options:
   --projects-dir <dir>    Where .aep fixtures live (default: fixtures)
   --timeout <ms>          Per-test body budget (default: 60000); launch
                           and teardown have their own bounds
+  --deadline-caller <ms>  Whole-run caller wait budget, measured from just
+                          before the run starts (with --deadline-stop and
+                          --deadline-recovery; all three or none)
+  --deadline-stop <ms>    Latest time an interrupted or timed-out body may
+                          still settle
+  --deadline-recovery <ms>  Latest time launch settlement, teardown, and
+                          reporting may take; must satisfy
+                          caller <= stop <= recovery
   --grep <substring>      Only run tests whose title contains this
   --capability <id>       Only run tests declaring this capability ID
                           (repeatable)
@@ -75,6 +83,9 @@ type CliOptions = {
   baselineDir?: string;
   projectsDir?: string;
   timeoutMs?: number;
+  deadlineCallerMs?: number;
+  deadlineStopMs?: number;
+  deadlineRecoveryMs?: number;
   grep?: string;
   capabilities?: string[];
   updateSnapshots?: boolean;
@@ -157,6 +168,23 @@ function parse(argv: readonly string[]): Parsed {
           return { files, options, error: "--timeout needs a positive number" };
         }
         options.timeoutMs = parsed;
+        break;
+      }
+      case "--deadline-caller":
+      case "--deadline-stop":
+      case "--deadline-recovery": {
+        const value = next();
+        const parsed = Number(value);
+        if (value === undefined || !Number.isFinite(parsed) || parsed <= 0) {
+          return { files, options, error: `${arg} needs a positive number` };
+        }
+        if (arg === "--deadline-caller") {
+          options.deadlineCallerMs = parsed;
+        } else if (arg === "--deadline-stop") {
+          options.deadlineStopMs = parsed;
+        } else {
+          options.deadlineRecoveryMs = parsed;
+        }
         break;
       }
       case "--grep": {
@@ -335,6 +363,34 @@ async function main(): Promise<number> {
     return 2;
   }
 
+  // The three deadline budgets travel as one contract: all or none, and in
+  // the same caller <= stop <= recovery order RunDeadline requires. They are
+  // relative to the run's start because an absolute monotonic timestamp means
+  // nothing to a caller in another process.
+  const callerBudgetMs = options.deadlineCallerMs;
+  const stopBudgetMs = options.deadlineStopMs;
+  const recoveryBudgetMs = options.deadlineRecoveryMs;
+  const deadlineGiven = [callerBudgetMs, stopBudgetMs, recoveryBudgetMs].filter(
+    (value) => value !== undefined,
+  ).length;
+  if (deadlineGiven > 0 && deadlineGiven < 3) {
+    process.stderr.write(
+      "--deadline-caller, --deadline-stop and --deadline-recovery must be given together\n",
+    );
+    return 2;
+  }
+  const deadlineComplete =
+    callerBudgetMs !== undefined &&
+    stopBudgetMs !== undefined &&
+    recoveryBudgetMs !== undefined;
+  if (
+    deadlineComplete &&
+    (callerBudgetMs > stopBudgetMs || stopBudgetMs > recoveryBudgetMs)
+  ) {
+    process.stderr.write("--deadline budgets must satisfy caller <= stop <= recovery\n");
+    return 2;
+  }
+
   // CLI > config > default, per option. Config paths are relative to the
   // config file's directory; CLI paths stay relative to the working
   // directory, resolved downstream as before.
@@ -426,9 +482,29 @@ async function main(): Promise<number> {
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onInterrupt);
 
+  // Budgets become absolute monotonic deadlines anchored at the run's start,
+  // matching the RunDeadline contract downstream callers rely on.
+  let deadline: RunDeadline | undefined;
+  if (
+    callerBudgetMs !== undefined &&
+    stopBudgetMs !== undefined &&
+    recoveryBudgetMs !== undefined
+  ) {
+    const base = monotonicNowMs();
+    deadline = {
+      callerDeadlineMs: base + callerBudgetMs,
+      stopDeadlineMs: base + stopBudgetMs,
+      recoveryDeadlineMs: base + recoveryBudgetMs,
+    };
+  }
+
   let summary;
   try {
-    summary = await run({ ...runOptions, signal: interrupt.signal });
+    summary = await run({
+      ...runOptions,
+      signal: interrupt.signal,
+      ...(deadline === undefined ? {} : { deadline }),
+    });
   } finally {
     process.off("SIGINT", onInterrupt);
     process.off("SIGTERM", onInterrupt);
