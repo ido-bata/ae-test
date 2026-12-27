@@ -310,6 +310,11 @@ ae-test [files...|--spec <glob>...] [options]
   --baseline-dir <dir>    snapshot baselines to commit (default ./__snapshots__)
   --projects-dir <dir>    where .aep fixtures live (default fixtures)
   --timeout <ms>          per-test budget (default 60000)
+  --deadline-caller <ms>  whole-run caller wait budget from run start
+                          (with --deadline-stop and --deadline-recovery)
+  --deadline-stop <ms>    latest time an interrupted/timed-out body settles
+  --deadline-recovery <ms>  latest time launch/teardown/reporting may take;
+                          caller <= stop <= recovery
   --grep <substring>      only tests whose title contains this
   --capability <id>       only tests declaring this capability ID (repeatable)
   --update-snapshots      record baselines instead of comparing

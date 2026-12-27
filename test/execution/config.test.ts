@@ -265,3 +265,136 @@ describe("CLI with config and discovery", () => {
     expect(report.results.map((r) => r.title)).toEqual(["cli test"]);
   });
 });
+
+describe("CLI deadline budgets", () => {
+  const resultsDir = (): string => join(dir, "results");
+
+  function writeBodySpec(dirPath: string, name: string, body: string): string {
+    const path = join(dirPath, name);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(
+      path,
+      `import { test, expect } from ${JSON.stringify(DIST_URL)};\n${body}\n`,
+      "utf-8",
+    );
+    return path;
+  }
+
+  function baseArgs(spec: string): string[] {
+    return [spec, "--fake-host", "--results-dir", resultsDir()];
+  }
+
+  function report(): { results: Array<{ status: string; durationMs: number }> } {
+    return JSON.parse(readFileSync(join(resultsDir(), "report.json"), "utf-8")) as {
+      results: Array<{ status: string; durationMs: number }>;
+    };
+  }
+
+  it("accepts all three budgets and still passes a normal spec", () => {
+    const project = join(dir, "project");
+    const spec = writeBodySpec(
+      project,
+      "ok.spec.mjs",
+      `test("passes", async () => { expect(1).toBe(1); });`,
+    );
+    const result = cli(
+      [
+        ...baseArgs(spec),
+        "--deadline-caller",
+        "30000",
+        "--deadline-stop",
+        "31000",
+        "--deadline-recovery",
+        "32000",
+      ],
+      project,
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(report().results[0]?.status).toBe("passed");
+  });
+
+  it("caps the post-timeout body drain at the stop deadline", () => {
+    const project = join(dir, "project");
+    const spec = writeBodySpec(
+      project,
+      "hang.spec.mjs",
+      `test("never settles", async () => { await new Promise(() => {}); });`,
+    );
+
+    // Baseline: no deadline flags, so the runner drains for the full
+    // drainTimeoutMs (5000) after the 300ms body budget.
+    const unbounded = cli([...baseArgs(spec), "--timeout", "300"], project);
+    expect(unbounded.status, unbounded.stderr).toBe(1);
+    const unboundedDuration = report().results[0]?.durationMs ?? 0;
+
+    // Same spec with CLI deadline budgets: the stop deadline cuts the drain
+    // short of the 5000ms default no matter how early the test started.
+    const bounded = cli(
+      [
+        ...baseArgs(spec),
+        "--timeout",
+        "300",
+        "--deadline-caller",
+        "2000",
+        "--deadline-stop",
+        "2200",
+        "--deadline-recovery",
+        "8000",
+      ],
+      project,
+    );
+    expect(bounded.status, bounded.stderr).toBe(1);
+    expect(report().results[0]?.status).toBe("timed-out");
+    // The deadline run must finish its drain materially sooner than the
+    // unbounded run; the margin absorbs launch/teardown jitter.
+    expect(report().results[0]?.durationMs ?? 0).toBeLessThan(unboundedDuration - 1500);
+  });
+
+  it("rejects a partial deadline triple as a setup error", () => {
+    const project = join(dir, "project");
+    const spec = writeBodySpec(project, "ok.spec.mjs", `test("passes", async () => {});`);
+    const result = cli(
+      [...baseArgs(spec), "--deadline-caller", "30000", "--deadline-stop", "31000"],
+      project,
+    );
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("given together");
+  });
+
+  it("rejects budgets out of caller <= stop <= recovery order", () => {
+    const project = join(dir, "project");
+    const spec = writeBodySpec(project, "ok.spec.mjs", `test("passes", async () => {});`);
+    const result = cli(
+      [
+        ...baseArgs(spec),
+        "--deadline-caller",
+        "5000",
+        "--deadline-stop",
+        "4000",
+        "--deadline-recovery",
+        "6000",
+      ],
+      project,
+    );
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("caller <= stop <= recovery");
+  });
+
+  it("rejects a non-positive budget", () => {
+    const project = join(dir, "project");
+    const spec = writeBodySpec(project, "ok.spec.mjs", `test("passes", async () => {});`);
+    const result = cli(
+      [
+        ...baseArgs(spec),
+        "--deadline-caller",
+        "0",
+        "--deadline-stop",
+        "1000",
+        "--deadline-recovery",
+        "2000",
+      ],
+      project,
+    );
+    expect(result.status).toBe(2);
+  });
+});
