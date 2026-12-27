@@ -132,7 +132,9 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
 
     // While this recovery is unreconciled, no other run may launch on the
     // route — in this process or a separate CLI invocation (issue #189).
-    claimPendingRecovery({
+    // Each generation claims its own marker so concurrent recoveries on
+    // the same route never release each other early (issue #192).
+    const claim = claimPendingRecovery({
       routeId: work.fixture.routeId,
       testId: work.testId,
       pid: process.pid,
@@ -141,6 +143,12 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
       stopDeadlineMs: work.deadline.stopDeadlineMs,
       recoveryDeadlineMs: work.deadline.recoveryDeadlineMs,
     });
+    if (claim === undefined) {
+      mark(
+        "pending-marker-unavailable",
+        "marker store unreachable; cross-process reentry exclusion absent",
+      );
+    }
 
     // A launch that outlives the recovery deadline is quarantined, but the
     // run keeps owning it: if it settles later, whatever it produced is
@@ -357,8 +365,8 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
       // The record is evidence, not a gate: a results directory that cannot
       // take it must not crash the recovery that already ran.
     }
-    // `recovered` releases the route for the next run; every other outcome
+    // `recovered` releases this generation's claim; every other outcome
     // keeps the marker refusing admission until an operator reconciles.
-    settlePendingRecovery(work.fixture.routeId, outcome);
+    settlePendingRecovery(claim, outcome);
   })();
 }

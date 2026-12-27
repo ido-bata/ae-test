@@ -161,6 +161,15 @@ export type RunOptions = {
    */
   readonly routeGate?: RouteGate;
   /**
+   * Cross-run pending-recovery exclusion for every fixture in the run.
+   * Defaults to "markers" — `session()` refuses while any deferred
+   * recovery claim on the route is unreconciled, failing closed when the
+   * marker store is unreachable. "external" delegates that exclusion to
+   * an outside admission mechanism (the managed fake's signed grant);
+   * internal use only.
+   */
+  readonly pendingRecovery?: "markers" | "external";
+  /**
    * Independent readback source for `context.readback` (#183): target state
    * acquired outside the operation's send path. A source object is shared
    * by every test; a factory is invoked once per launched session so the
@@ -571,6 +580,9 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
       onLaunchSettled: settlePendingRecovery,
       runId,
       routeGate,
+      ...(options.pendingRecovery === undefined
+        ? {}
+        : { pendingRecovery: options.pendingRecovery }),
       callerWaitAtMs,
       receiptAtMs: () => receiptMark.atMs,
       ...(options.readback === undefined ? {} : { readback: options.readback }),
@@ -791,6 +803,8 @@ type OneTestOptions = {
   runId: string;
   /** Debug-route gate shared by every fixture in the run. */
   routeGate: RouteGate;
+  /** Cross-run pending-recovery exclusion mode; see RunOptions. */
+  pendingRecovery?: "markers" | "external" | undefined;
   /** Independent readback source (or per-session factory) for `context.readback`. */
   readback?: IndependentReadbackSource | ReadbackSourceFactory;
   /** Reads the run's actual receipt stamp; see `receiptMark` in runSuite. */
@@ -837,6 +851,9 @@ async function runOne(
       ? {}
       : { hostEnv: options.hostEnv }),
     routeGate: options.routeGate,
+    ...(options.pendingRecovery === undefined
+      ? {}
+      : { pendingRecovery: options.pendingRecovery }),
   };
   const fixture = new TestFixture(testInfo, fixtureOptions);
   const testId = declaration.id.replace(/[^a-zA-Z0-9._-]+/g, "-");
