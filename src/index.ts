@@ -118,10 +118,11 @@ export {
   loadTestFiles,
   countByStatus,
   hasFailures,
+  monotonicNowMs,
   DEFAULT_RESULTS_DIR,
   DEFAULT_BASELINE_DIR,
 } from "./runner.js";
-export type { RunOptions } from "./runner.js";
+export type { RunDeadline, RunOptions } from "./runner.js";
 
 export {
   formatRun,
@@ -147,6 +148,7 @@ export type { ExecutionRoute, RouteAdmission, RouteQualification, RouteRecord } 
 export type {
   Artifact,
   ConformanceExpectation,
+  FailureRecovery,
   Fixture,
   FixtureDigest,
   RenderedFrame,

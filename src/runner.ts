@@ -53,6 +53,7 @@ import {
   REAL_TRANSPORT_KIND,
   type Artifact,
   type CleanupOutcome,
+  type FailureRecovery,
   type RunSummary,
   type SessionFacts,
   type TestContext,
@@ -63,6 +64,26 @@ import {
 } from "./types.js";
 
 export const DEFAULT_RESULTS_DIR = ".ae-test-results";
+
+/**
+ * Absolute monotonic deadlines for one run, in milliseconds from an arbitrary
+ * epoch (`process.hrtime.bigint()`). `timeoutMs` remains the per-test body
+ * operation budget; this object bounds the caller-visible wait, the stop
+ * drain, and ownership recovery without resetting an inherited budget.
+ */
+export type RunDeadline = {
+  /** Stop normal launch/body waits at this absolute monotonic time. */
+  readonly callerDeadlineMs: number;
+  /** Latest time an interrupted or timed-out body may still settle. */
+  readonly stopDeadlineMs: number;
+  /** Latest time launch settlement, teardown, and reporting may take. */
+  readonly recoveryDeadlineMs: number;
+};
+
+/** Current value on the same monotonic clock `RunDeadline` uses. */
+export function monotonicNowMs(): number {
+  return Number(process.hrtime.bigint()) / 1e6;
+}
 
 /**
  * Where snapshot baselines live by default: a directory meant to be committed,
@@ -112,6 +133,13 @@ export type RunOptions = {
    * The CLI wires this to SIGINT/SIGTERM.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Absolute monotonic deadlines for the whole run. `timeoutMs` stays the
+   * per-test body budget; `deadline` adds the caller wait, stop drain, and
+   * recovery bounds measured from before the first launch. Values are not
+   * reset by spec loading, launch, drain, or teardown.
+   */
+  readonly deadline?: RunDeadline;
   /**
    * How long teardown may wait for `session.close()` before the cleanup
    * is reported as timed out. Defaults to the per-operation timeout plus
@@ -201,6 +229,34 @@ class RunInterruptedError extends Error {
   }
 }
 
+/** A caller or recovery deadline expired while the runner was waiting. */
+class RunDeadlineError extends Error {
+  readonly stage: "launch" | "body";
+  readonly deadline: "caller" | "recovery";
+
+  constructor(stage: "launch" | "body", deadline: "caller" | "recovery", message?: string) {
+    super(
+      message ??
+        `the run ${deadline === "caller" ? "caller deadline" : "recovery deadline"} expired during ${stage === "launch" ? "session launch" : "the test body"}`,
+    );
+    this.name = "RunDeadlineError";
+    this.stage = stage;
+    this.deadline = deadline;
+  }
+}
+
+/** The launch was still in flight when the recovery deadline expired. */
+class LaunchUnresolvedError extends RunDeadlineError {
+  constructor() {
+    super(
+      "launch",
+      "recovery",
+      "session launch did not settle within the recovery deadline; ownership is unverified",
+    );
+    this.name = "LaunchUnresolvedError";
+  }
+}
+
 /**
  * How long a timed-out or interrupted body is given to settle before
  * teardown begins. The wait exists so operations already in flight can
@@ -222,6 +278,23 @@ const MIN_TEARDOWN_TIMEOUT_MS = 30_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+function validateRunDeadline(deadline: RunDeadline): void {
+  const values = [
+    deadline.callerDeadlineMs,
+    deadline.stopDeadlineMs,
+    deadline.recoveryDeadlineMs,
+  ];
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error("run deadline values must be finite monotonic milliseconds");
+  }
+  if (
+    deadline.callerDeadlineMs > deadline.stopDeadlineMs ||
+    deadline.stopDeadlineMs > deadline.recoveryDeadlineMs
+  ) {
+    throw new Error("run deadline must satisfy caller <= stop <= recovery");
+  }
 }
 
 let loadGeneration = 0;
@@ -311,6 +384,9 @@ export async function run(options: RunOptions): Promise<RunSummary> {
 /** Internal declarations use the normal lifecycle without loading specs or
  * reading or clearing another suite's global registration state. */
 export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cleanupDeadline?: number): Promise<RunSummary> {
+  if (options.deadline !== undefined) {
+    validateRunDeadline(options.deadline);
+  }
   const { registeredTests } = await import("./registry.js");
   const began = Date.now();
 
@@ -412,12 +488,18 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
             os: process.platform,
             arch: process.arch,
           });
+    const deadlineExpired =
+      options.deadline !== undefined &&
+      results.length > 0 &&
+      monotonicNowMs() >= options.deadline.callerDeadlineMs;
     const blockReason =
       envBlock ??
       continuationHalt?.reason ??
-      (options.signal?.aborted === true && !declaration.skip
-        ? "the run was interrupted before this test started"
-        : undefined);
+      (deadlineExpired
+        ? "the run deadline expired before this test started"
+        : options.signal?.aborted === true && !declaration.skip
+          ? "the run was interrupted before this test started"
+          : undefined);
     if (blockReason !== undefined) {
       const blocked = blockedResult(
         declaration,
@@ -435,6 +517,7 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
       legacySnapshotsDir,
       updateSnapshots: options.updateSnapshots ?? false,
       signal: options.signal,
+      deadline: options.deadline,
       teardownTimeoutMs: options.teardownTimeoutMs,
       cleanupDeadline,
       drainTimeoutMs: options.drainTimeoutMs,
@@ -631,6 +714,8 @@ type OneTestOptions = {
   timeoutMs?: number | undefined;
   /** Aborts the in-flight wait; the session is still torn down. */
   signal?: AbortSignal | undefined;
+  /** Absolute caller/stop/recovery bounds inherited from the run. */
+  deadline?: RunDeadline | undefined;
   teardownTimeoutMs?: number | undefined;
   cleanupDeadline?: number | undefined;
   drainTimeoutMs?: number | undefined;
@@ -717,6 +802,9 @@ async function runOne(
   let collectionError: string | undefined;
   let snapshots: SnapshotStore | undefined;
   let launched = false;
+  let launchAttempted = false;
+  let launchUnresolved = false;
+  let failureError: unknown;
   let bodyStarted = false;
   let bodySettled = true;
 
@@ -726,7 +814,14 @@ async function runOne(
     if (options.signal?.aborted === true) {
       throw new RunInterruptedError("");
     }
-    session = await launchSession(fixture, options.signal);
+    if (
+      options.deadline !== undefined &&
+      monotonicNowMs() >= options.deadline.callerDeadlineMs
+    ) {
+      throw new RunDeadlineError("launch", "caller");
+    }
+    launchAttempted = true;
+    session = await launchSession(fixture, options.signal, options.deadline);
     launched = true;
     options.onLaunchSettled?.();
     // The baseline directory is environment-scoped, and the environment is
@@ -842,8 +937,13 @@ async function runOne(
           throw error;
         },
       );
-    await withBudget(body, budgetMs, declaration.title, options.signal);
+    await withBudget(body, budgetMs, declaration.title, options.signal, options.deadline);
   } catch (error) {
+    failureError = error;
+    launchUnresolved = error instanceof LaunchUnresolvedError;
+    if (launchUnresolved) {
+      fixture.markLaunchUnresolved();
+    }
     // A failed launch is still a settled launch attempt: the recovery a
     // previous `continue` verdict committed has now been measured, win or
     // lose. Idempotent — a launch that already succeeded settled earlier.
@@ -853,7 +953,7 @@ async function runOne(
     // leaves through its handles while settlement is observed.
     fixture.revoke();
     status =
-      error instanceof TestTimeoutError
+      error instanceof TestTimeoutError || error instanceof RunDeadlineError
         ? "timed-out"
         : error instanceof RunInterruptedError
           ? "interrupted"
@@ -868,10 +968,19 @@ async function runOne(
     if (
       bodyStarted &&
       !bodySettled &&
-      (error instanceof TestTimeoutError || error instanceof RunInterruptedError)
+      (error instanceof TestTimeoutError ||
+        error instanceof RunInterruptedError ||
+        error instanceof RunDeadlineError)
     ) {
-      const drainMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
-      const deadline = Date.now() + drainMs;
+      const configuredDrainMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+      const stopRemainingMs =
+        options.deadline === undefined
+          ? configuredDrainMs
+          : Math.min(
+              configuredDrainMs,
+              Math.max(0, Math.floor(options.deadline.stopDeadlineMs - monotonicNowMs())),
+            );
+      const deadline = Date.now() + stopRemainingMs;
       while (!bodySettled && Date.now() < deadline) {
         await delay(Math.min(50, Math.max(deadline - Date.now(), 1)));
       }
@@ -916,7 +1025,7 @@ async function runOne(
       collectionError =
         error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     }
-    cleanup = await boundedTeardown(fixture, options);
+    cleanup = await boundedTeardown(fixture, options, launchUnresolved);
   }
 
   // A body that passed does not make the test pass if the session could not
@@ -950,6 +1059,19 @@ async function runOne(
     };
   }
 
+  if (failure !== undefined && failureError !== undefined) {
+    const recovery = describeRecovery(failureError, {
+      cleanup,
+      launchAttempted,
+      launched,
+      observedSession,
+      unresolvedLaunch: launchUnresolved,
+    });
+    if (recovery !== undefined) {
+      failure = { ...failure, recovery };
+    }
+  }
+
   return {
     id: declaration.id,
     title: declaration.title,
@@ -970,44 +1092,96 @@ async function runOne(
 /**
  * Waits for the session launch, unless the run is interrupted first.
  *
- * A launch cannot be cancelled either, so an abort does not drop it: the
- * launch is still awaited to settlement — ae-a8n bounds it with its own
- * transport timeouts — because a session that arrives after the runner
- * stopped looking would be an After Effects nobody owns or closes. Once it
- * settles, the interrupted error propagates and the normal teardown path
- * closes whatever launched.
+ * A launch cannot be cancelled either, so an abort or caller deadline does
+ * not drop it: with an explicit `RunDeadline` the launch is awaited only
+ * until the recovery deadline — ae-a8n's own transport timeouts may be much
+ * longer — because a session that arrives after the runner stopped looking
+ * would be an After Effects nobody owns or closes. A launch still pending at
+ * the recovery deadline is reported unresolved instead of silently dropped.
  */
 async function launchSession(
   fixture: TestFixture,
   signal: AbortSignal | undefined,
+  deadline: RunDeadline | undefined,
 ): Promise<AfterEffects> {
+  if (deadline !== undefined && monotonicNowMs() >= deadline.callerDeadlineMs) {
+    throw new RunDeadlineError("launch", "caller");
+  }
   const launching = fixture.session();
-  if (signal === undefined) {
+  if (signal === undefined && deadline === undefined) {
     return launching;
   }
   let onAbort: () => void = () => {};
+  let deadlineTimer: NodeJS.Timeout | undefined;
   const interrupted = new Promise<never>((_, rejectPromise) => {
     onAbort = () => rejectPromise(new RunInterruptedError("launch"));
-    if (signal.aborted) {
+    if (signal?.aborted === true) {
       onAbort();
     } else {
-      signal.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
+    }
+    if (deadline !== undefined) {
+      const callerRemainingMs = deadline.callerDeadlineMs - monotonicNowMs();
+      if (callerRemainingMs <= 0) {
+        rejectPromise(new RunDeadlineError("launch", "caller"));
+        return;
+      }
+      deadlineTimer = setTimeout(() => {
+        rejectPromise(new RunDeadlineError("launch", "caller"));
+      }, callerRemainingMs);
     }
   });
   try {
     return await Promise.race([launching, interrupted]);
   } catch (error) {
-    if (!(error instanceof RunInterruptedError)) {
+    if (!(error instanceof RunInterruptedError || error instanceof RunDeadlineError)) {
       throw error;
     }
-    // The launch is still in flight; wait for it so the session it
-    // produces is owned by the fixture and reaches teardown. A launch
-    // that fails meanwhile reports its own error instead — that is the
-    // more actionable fact.
-    await launching;
-    throw error;
+    if (deadline === undefined) {
+      // Without an explicit recovery bound the only safe wait is settlement:
+      // dropping the launch here would orphan whatever it starts.
+      await launching;
+      throw error;
+    }
+    // The caller stopped waiting, but the launch may still settle inside the
+    // recovery budget. Wait for that settlement so a delayed session is owned
+    // by the fixture and reaches teardown; a launch that fails meanwhile
+    // reports its own error, and one still pending at the recovery deadline
+    // is reported as unresolved rather than silently dropped.
+    const recoveryRemainingMs = deadline.recoveryDeadlineMs - monotonicNowMs();
+    if (recoveryRemainingMs <= 0) {
+      throw new LaunchUnresolvedError();
+    }
+    const settled = launching.then(
+      (value) => ({ state: "resolved" as const, value }),
+      (launchError: unknown) => ({ state: "rejected" as const, error: launchError }),
+    );
+    let recoveryTimer: NodeJS.Timeout | undefined;
+    const expired = new Promise<{ state: "pending" }>((resolvePromise) => {
+      recoveryTimer = setTimeout(
+        () => resolvePromise({ state: "pending" }),
+        recoveryRemainingMs,
+      );
+    });
+    try {
+      const outcome = await Promise.race([settled, expired]);
+      if (outcome.state === "rejected") {
+        throw outcome.error;
+      }
+      if (outcome.state === "pending") {
+        throw new LaunchUnresolvedError();
+      }
+      throw error;
+    } finally {
+      if (recoveryTimer !== undefined) {
+        clearTimeout(recoveryTimer);
+      }
+    }
   } finally {
-    signal.removeEventListener("abort", onAbort);
+    signal?.removeEventListener("abort", onAbort);
+    if (deadlineTimer !== undefined) {
+      clearTimeout(deadlineTimer);
+    }
   }
 }
 
@@ -1023,20 +1197,37 @@ function withBudget<T>(
   timeoutMs: number,
   title: string,
   signal: AbortSignal | undefined,
+  deadline: RunDeadline | undefined,
 ): Promise<T> {
   return new Promise<T>((resolvePromise, rejectPromise) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      rejectPromise(new TestTimeoutError(title, timeoutMs));
-    }, timeoutMs);
+    let callerTimer: NodeJS.Timeout | undefined;
     const onAbort = (): void => {
       cleanup();
       rejectPromise(new RunInterruptedError("body"));
     };
+    const timer = setTimeout(() => {
+      cleanup();
+      rejectPromise(new TestTimeoutError(title, timeoutMs));
+    }, timeoutMs);
     const cleanup = (): void => {
       clearTimeout(timer);
+      if (callerTimer !== undefined) {
+        clearTimeout(callerTimer);
+      }
       signal?.removeEventListener("abort", onAbort);
     };
+    if (deadline !== undefined) {
+      const callerRemainingMs = deadline.callerDeadlineMs - monotonicNowMs();
+      if (callerRemainingMs <= 0) {
+        cleanup();
+        rejectPromise(new RunDeadlineError("body", "caller"));
+        return;
+      }
+      callerTimer = setTimeout(() => {
+        cleanup();
+        rejectPromise(new RunDeadlineError("body", "caller"));
+      }, callerRemainingMs);
+    }
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted === true) {
       onAbort();
@@ -1068,17 +1259,45 @@ function withBudget<T>(
 async function boundedTeardown(
   fixture: TestFixture,
   options: OneTestOptions,
+  unresolvedLaunch = false,
 ): Promise<CleanupOutcome | undefined> {
-  const remaining = () => options.cleanupDeadline === undefined ? Infinity :
-    options.cleanupDeadline - Number(process.hrtime.bigint()) / 1e6;
-  const exhausted = { status: "failed", name: "TeardownTimeoutError", message: "Managed cleanup deadline exceeded" } as const;
-  const teardownMs = Math.min(Math.floor(remaining()),
+  const absoluteDeadline = [
+    options.cleanupDeadline,
+    options.deadline?.recoveryDeadlineMs,
+  ].reduce<number | undefined>(
+    (earliest, candidate) =>
+      candidate === undefined
+        ? earliest
+        : earliest === undefined
+          ? candidate
+          : Math.min(earliest, candidate),
+    undefined,
+  );
+  const remaining = () =>
+    absoluteDeadline === undefined ? Infinity : absoluteDeadline - monotonicNowMs();
+  const exhausted = {
+    status: "failed",
+    name: "TeardownTimeoutError",
+    message: "Recovery deadline exceeded",
+  } as const;
+  if (unresolvedLaunch) {
+    return {
+      status: "failed",
+      name: "LaunchUnresolvedError",
+      message: "session launch did not settle within the recovery deadline; ownership is unverified",
+    };
+  }
+  const teardownMs = Math.min(
+    Math.floor(remaining()),
     options.teardownTimeoutMs ??
-    Math.max(
-      (options.timeoutMs ?? DEFAULT_TIMEOUT_MS) + TEARDOWN_MARGIN_MS,
-      MIN_TEARDOWN_TIMEOUT_MS,
-    ));
-  if (teardownMs <= 0 && options.cleanupDeadline !== undefined) return exhausted;
+      Math.max(
+        (options.timeoutMs ?? DEFAULT_TIMEOUT_MS) + TEARDOWN_MARGIN_MS,
+        MIN_TEARDOWN_TIMEOUT_MS,
+      ),
+  );
+  if (teardownMs <= 0 && absoluteDeadline !== undefined) {
+    return exhausted;
+  }
   const teardown = fixture.teardown();
   let timer: NodeJS.Timeout | undefined;
   const expired = new Promise<CleanupOutcome>((resolvePromise) => {
@@ -1104,6 +1323,38 @@ async function boundedTeardown(
     // never surface as unhandled.
     void teardown.catch(() => {});
   }
+}
+
+function describeRecovery(
+  error: unknown,
+  facts: {
+    readonly cleanup: CleanupOutcome | undefined;
+    readonly launchAttempted: boolean;
+    readonly launched: boolean;
+    readonly observedSession: AfterEffects | undefined;
+    readonly unresolvedLaunch: boolean;
+  },
+): FailureRecovery | undefined {
+  if (!(error instanceof RunDeadlineError || error instanceof RunInterruptedError)) {
+    return undefined;
+  }
+  const phase = facts.launched ? "body" : "launch";
+  if (phase === "launch" && !facts.launchAttempted) {
+    return { delivery: "not-sent", state: "not-required", reentry: "blocked" };
+  }
+  const unrecovered =
+    facts.unresolvedLaunch || facts.cleanup?.status === "failed";
+  const delivery =
+    phase === "body"
+      ? "unknown"
+      : facts.observedSession !== undefined
+        ? "confirmed"
+        : "unknown";
+  return {
+    delivery,
+    state: unrecovered ? "unrecovered" : "recovered",
+    reentry: "blocked",
+  };
 }
 
 function describeFailure(error: unknown, session: AfterEffects | undefined): TestFailure {

@@ -52,6 +52,18 @@ export type CleanupOutcome =
   | { readonly status: "ok"; readonly quit: boolean }
   | { readonly status: "failed"; readonly name: string; readonly message: string };
 
+/**
+ * What the runner can prove about an interrupted or deadline-bound execution.
+ * `delivery` is the certainty of the interrupted operation reaching its
+ * target; `state` is whether the runner recovered ownership before reporting;
+ * `reentry` is whether a later test in the same run may launch.
+ */
+export type FailureRecovery = {
+  readonly delivery: "not-sent" | "unknown" | "confirmed";
+  readonly state: "recovered" | "unrecovered" | "not-required";
+  readonly reentry: "blocked" | "permitted";
+};
+
 export type Artifact = {
   readonly name: string;
   readonly path: string;
@@ -247,6 +259,12 @@ export type TestFailure = {
     readonly route: string;
     readonly reason: string;
   };
+  /**
+   * Set when the run's caller deadline or abort signal cut the test short.
+   * The stage is `phase`; this records delivery certainty, whether ownership
+   * was recovered, and whether re-entry is allowed.
+   */
+  readonly recovery?: FailureRecovery;
 };
 
 export type TestResult = {

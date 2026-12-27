@@ -20,9 +20,10 @@ import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
 import {
   exitCodeFor,
   formatRun,
+  monotonicNowMs,
   run,
 } from "../../dist/index.js";
-import type { RunOptions, RunSummary } from "../../dist/index.js";
+import type { RunDeadline, RunOptions, RunSummary } from "../../dist/index.js";
 
 type ReportSnapshot = Pick<RunSummary, "results" | "partial">;
 
@@ -92,12 +93,49 @@ class HungCloseTransport extends FakeAfterEffectsTransport {
 
 /** session launch answers only after `delayMs`. */
 class SlowLaunchTransport extends FakeAfterEffectsTransport {
+  launches = 0;
   constructor(private readonly delayMs: number) {
     super();
   }
   override async launch(): Promise<void> {
+    this.launches += 1;
     await new Promise((resolvePromise) => setTimeout(resolvePromise, this.delayMs));
     await super.launch();
+  }
+}
+
+function deadlineIn(callerMs: number, stopMs: number, recoveryMs: number): RunDeadline {
+  const now = monotonicNowMs();
+  return {
+    callerDeadlineMs: now + callerMs,
+    stopDeadlineMs: now + stopMs,
+    recoveryDeadlineMs: now + recoveryMs,
+  };
+}
+
+/** session launch never answers; the runner must bound the wait itself. */
+class NeverLaunchTransport extends FakeAfterEffectsTransport {
+  launches = 0;
+  override launch(): Promise<void> {
+    this.launches += 1;
+    return new Promise<void>(() => {});
+  }
+}
+
+/** session launch answers only when the test releases it. */
+class GatedLaunchTransport extends FakeAfterEffectsTransport {
+  launches = 0;
+  #release: (() => void) | undefined;
+  readonly #gate = new Promise<void>((resolvePromise) => {
+    this.#release = resolvePromise;
+  });
+  override async launch(): Promise<void> {
+    this.launches += 1;
+    await this.#gate;
+    await super.launch();
+  }
+  release(): void {
+    this.#release?.();
   }
 }
 
@@ -251,7 +289,11 @@ test("waits for a session", async ({ ae }) => { await ae.version(); });
     const pending = run(
       options(file, { transport, signal: controller.signal, timeoutMs: 30_000 }),
     );
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    // Interrupt only once the launch is actually in flight.
+    for (let i = 0; i < 500 && transport.launches === 0; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(transport.launches).toBe(1);
     controller.abort();
     const summary = await pending;
 
@@ -266,6 +308,181 @@ test("waits for a session", async ({ ae }) => { await ae.version(); });
     // The session did launch: the report must say so, or the evidence
     // claims a run that never touched a host.
     expect(summary.results[0]?.session?.launched).toBe(true);
+  });
+});
+
+describe("a launch that outlives the run deadline", () => {
+  it("still passes a normal test inside the deadline", async () => {
+    const file = writeSpec(
+      "normal-deadline.spec.ts",
+      `test("passes", async ({ ae }) => { await ae.version(); });\n`,
+    );
+    const summary = await run(
+      options(file, {
+        deadline: deadlineIn(5_000, 5_100, 5_200),
+        timeoutMs: 1_000,
+      }),
+    );
+    expect(summary.results[0]).toMatchObject({ status: "passed" });
+    expect(summary.results[0]?.failure?.recovery).toBeUndefined();
+  });
+
+  it("returns a typed unrecovered failure inside the recovery deadline", async () => {
+    const file = writeSpec(
+      "unresolved-launch.spec.ts",
+      `
+test("first", async ({ ae }) => { await ae.version(); });
+test("second", async ({ ae }) => { await ae.version(); });
+`,
+    );
+    const transport = new NeverLaunchTransport();
+    const began = monotonicNowMs();
+    const summary = await run(
+      options(file, {
+        transport,
+        // Deadlines are absolute from before run(), so they must also cover
+        // spec loading before the launch is even attempted.
+        deadline: deadlineIn(2_000, 2_200, 3_500),
+        teardownTimeoutMs: 50,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    const elapsedMs = monotonicNowMs() - began;
+
+    expect(elapsedMs).toBeLessThan(6_000);
+    expect(transport.launches).toBe(1);
+    expect(transport.closed).toBe(false);
+    expect(summary.results[0]).toMatchObject({
+      status: "timed-out",
+      failure: {
+        name: "LaunchUnresolvedError",
+        phase: "launch",
+        recovery: { delivery: "unknown", state: "unrecovered", reentry: "blocked" },
+      },
+      cleanup: { status: "failed", name: "LaunchUnresolvedError" },
+    });
+    expect(summary.results[1]).toMatchObject({ status: "blocked" });
+    expect(summary.results[1]?.blockedReason).toMatch(/deadline|interrupted|clean up|session/i);
+    expect(exitCodeFor(summary)).toBe(1);
+  });
+
+  it("recovers a launch that settles after the caller deadline but inside recovery", async () => {
+    const file = writeSpec(
+      "delayed-launch.spec.ts",
+      `
+test("first", async ({ ae }) => { await ae.version(); });
+test("second", async ({ ae }) => { await ae.version(); });
+`,
+    );
+    const transport = new GatedLaunchTransport();
+    const deadline = deadlineIn(2_000, 2_200, 4_500);
+    const pending = run(
+      options(file, {
+        transport,
+        deadline,
+        teardownTimeoutMs: 200,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    // Wait for the launch to be in flight, then release it only after the
+    // caller deadline has passed but inside the recovery deadline.
+    for (let i = 0; i < 500 && transport.launches === 0; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(transport.launches).toBe(1);
+    const releaseAt = deadline.callerDeadlineMs + 50 - monotonicNowMs();
+    if (releaseAt > 0) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, releaseAt));
+    }
+    transport.release();
+    const summary = await pending;
+
+    expect(transport.launches).toBe(1);
+    expect(transport.closed).toBe(true);
+    expect(summary.results[0]).toMatchObject({
+      status: "timed-out",
+      failure: {
+        name: "RunDeadlineError",
+        phase: "launch",
+        recovery: { delivery: "confirmed", state: "recovered", reentry: "blocked" },
+      },
+      cleanup: { status: "ok", quit: true },
+      session: { launched: true },
+    });
+    expect(summary.results[1]).toMatchObject({ status: "blocked" });
+  });
+
+  it("launches nothing when the caller deadline already expired", async () => {
+    const file = writeSpec(
+      "expired-deadline.spec.ts",
+      `
+test("first", async ({ ae }) => { await ae.version(); });
+test("second", async ({ ae }) => { await ae.version(); });
+`,
+    );
+    const transport = new NeverLaunchTransport();
+    const now = monotonicNowMs();
+    const summary = await run(
+      options(file, {
+        transport,
+        deadline: {
+          callerDeadlineMs: now - 10,
+          stopDeadlineMs: now - 5,
+          recoveryDeadlineMs: now,
+        },
+      }),
+    );
+
+    expect(transport.launches).toBe(0);
+    expect(summary.results[0]).toMatchObject({
+      status: "timed-out",
+      failure: {
+        name: "RunDeadlineError",
+        phase: "launch",
+        recovery: { delivery: "not-sent", state: "not-required", reentry: "blocked" },
+      },
+    });
+    expect(summary.results[1]).toMatchObject({ status: "blocked" });
+  });
+
+  it("caps the post-timeout body drain at the stop deadline", async () => {
+    const file = writeSpec(
+      "deadline-body.spec.ts",
+      `
+test("hangs", async () => { await globalThis.__gate3; });
+`,
+    );
+    let release!: () => void;
+    (globalThis as { __gate3?: Promise<void> }).__gate3 = new Promise<void>((resolvePromise) => {
+      release = resolvePromise;
+    });
+    const transport = new FakeAfterEffectsTransport();
+    const began = monotonicNowMs();
+    const summary = await run(
+      options(file, {
+        transport,
+        deadline: deadlineIn(2_500, 2_800, 4_000),
+        timeoutMs: 30_000,
+        drainTimeoutMs: 30_000,
+        teardownTimeoutMs: 200,
+      }),
+    );
+    const elapsedMs = monotonicNowMs() - began;
+
+    expect(elapsedMs).toBeLessThan(6_000);
+    expect(summary.results[0]).toMatchObject({
+      status: "timed-out",
+      failure: {
+        name: "RunDeadlineError",
+        phase: "body",
+        bodyStillRunning: true,
+        recovery: { delivery: "unknown", state: "recovered", reentry: "blocked" },
+      },
+      cleanup: { status: "ok", quit: true },
+    });
+    release();
   });
 });
 

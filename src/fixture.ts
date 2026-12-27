@@ -264,6 +264,15 @@ export class TestFixture {
   }
 
   /**
+   * Marks this fixture's route quarantined when a launch outlived the
+   * recovery deadline: the outcome is unknown, so the run must not admit
+   * another launch on the same gate.
+   */
+  markLaunchUnresolved(): void {
+    this.#routeGate.recordClosure(this.#routeId, "unknown");
+  }
+
+  /**
    * Always closes the session, even after a failure, and says how that went.
    *
    * The edits being discarded are this test's own, in an AE this run started
