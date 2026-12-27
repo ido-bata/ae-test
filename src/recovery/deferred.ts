@@ -16,12 +16,16 @@
  * when ownership was recovered or quarantined.
  */
 
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { AfterEffects } from "@ido-bata/ae-a8n";
 
 import { monotonicNowMs } from "./clock.js";
+import {
+  claimPendingRecovery,
+  settlePendingRecovery,
+} from "./pending.js";
 import type { RunDeadline } from "../runner.js";
 import type { TestFixture } from "../fixture.js";
 import type { CleanupOutcome } from "../types.js";
@@ -52,8 +56,14 @@ export type DeferredRecoveryWork = {
    * Reused rather than restarted: there is exactly one close per session.
    */
   readonly teardown?: Promise<CleanupOutcome | undefined> | undefined;
-  /** Monotonic time the typed result was returned to the caller. */
-  readonly returnedAtMs: number;
+  /**
+   * Reads the monotonic time the run's typed result actually became
+   * receivable — stamped by the suite after the final report write, never
+   * approximated by tracker bookkeeping. `undefined` while the run has not
+   * returned (e.g. it failed before writing its report); the record then
+   * carries `returnedAtMs: null` rather than a invented time.
+   */
+  readonly receiptAtMs: () => number | undefined;
 };
 
 type RecoveryEvent = {
@@ -118,22 +128,102 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
     let outcome: RecoveryOutcome = "recovered";
     let cleanup: CleanupOutcome | undefined;
     let detail: string | undefined;
+    const recordPath = join(work.outputDir, "recovery.json");
+
+    // While this recovery is unreconciled, no other run may launch on the
+    // route — in this process or a separate CLI invocation (issue #189).
+    claimPendingRecovery({
+      routeId: work.fixture.routeId,
+      testId: work.testId,
+      pid: process.pid,
+      outputDir: work.outputDir,
+      callerDeadlineMs: work.deadline.callerDeadlineMs,
+      stopDeadlineMs: work.deadline.stopDeadlineMs,
+      recoveryDeadlineMs: work.deadline.recoveryDeadlineMs,
+    });
+
+    // A launch that outlives the recovery deadline is quarantined, but the
+    // run keeps owning it: if it settles later, whatever it produced is
+    // closed through the same fixture and the record is amended — an
+    // After Effects nobody owns is never left behind (issue #189).
+    const retainLateLaunch = (): void => {
+      const launching = work.launch;
+      if (launching === undefined) {
+        return;
+      }
+      void launching.then(
+        async () => {
+          events.push({ atMs: monotonicNowMs(), kind: "launch-settled-late" });
+          try {
+            const lateCleanup = await work.fixture.teardown();
+            events.push({
+              atMs: monotonicNowMs(),
+              kind: "teardown-late",
+              detail:
+                lateCleanup === undefined
+                  ? "no session to close"
+                  : lateCleanup.status === "failed"
+                    ? `${lateCleanup.name}: ${lateCleanup.message}`
+                    : "session closed",
+            });
+          } catch (error) {
+            events.push({
+              atMs: monotonicNowMs(),
+              kind: "teardown-late",
+              detail: `teardown threw: ${describeError(error)}`,
+            });
+          }
+          rewriteRecordFile();
+        },
+        () => {
+          // A launch that rejects after the deadline produced nothing to own.
+        },
+      );
+    };
+
+    // Rewrites recovery.json with the events accumulated so far. Used when
+    // a late settlement lands after the bounded record was already written;
+    // before that write it is a no-op because the final write snapshots the
+    // same shared `events` array.
+    const rewriteRecordFile = (): void => {
+      try {
+        const existing = JSON.parse(readFileSync(recordPath, "utf-8")) as Record<
+          string,
+          unknown
+        >;
+        writeFileSync(
+          recordPath,
+          `${JSON.stringify(
+            { ...existing, events: [...events], finishedAtMs: monotonicNowMs() },
+            null,
+            2,
+          )}\n`,
+          "utf-8",
+        );
+      } catch {
+        // No record on disk yet (the final write will include these events)
+        // or the directory is gone — either way there is nothing safe to do.
+      }
+    };
 
     // 1. Launch settlement, bounded by the recovery deadline. A launch that
     //    resolves here lands in the fixture and reaches teardown below; one
-    //    still pending at the deadline is quarantined, never abandoned.
+    //    still pending at the deadline is quarantined, never abandoned —
+    //    and still owned via retainLateLaunch.
     if (work.launch !== undefined) {
       const left = remainingMs();
       if (left <= 0) {
         mark("launch-unresolved", "recovery deadline already expired");
         work.fixture.markLaunchUnresolved();
         outcome = "quarantined";
+        retainLateLaunch();
       } else {
         const settled = await settleWithin(work.launch, left);
         if (!settled.settled) {
           mark("launch-unresolved", `still pending ${Math.round(left)}ms after the caller deadline`);
           work.fixture.markLaunchUnresolved();
           outcome = "quarantined";
+          retainLateLaunch();
         } else if (settled.error !== undefined) {
           mark("launch-failed", describeError(settled.error));
           detail = `launch rejected after the caller deadline: ${describeError(settled.error)}`;
@@ -230,6 +320,22 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
       }
     }
 
+    // The typed result's actual receipt is stamped by the suite after the
+    // final report write — wait for it, bounded by the recovery deadline,
+    // so `returnedAtMs` is when the caller could really read the result,
+    // not when the tracker took ownership (issue #189).
+    let returnedAtMs = work.receiptAtMs();
+    while (returnedAtMs === undefined) {
+      const left = remainingMs();
+      if (left <= 0) {
+        break;
+      }
+      await new Promise((resolvePromise) =>
+        setTimeout(resolvePromise, Math.min(25, left)),
+      );
+      returnedAtMs = work.receiptAtMs();
+    }
+
     const record = {
       schema: RECOVERY_SCHEMA,
       testId: work.testId,
@@ -238,7 +344,7 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
         stopDeadlineMs: work.deadline.stopDeadlineMs,
         recoveryDeadlineMs: work.deadline.recoveryDeadlineMs,
       },
-      returnedAtMs: work.returnedAtMs,
+      returnedAtMs: returnedAtMs ?? null,
       finishedAtMs: monotonicNowMs(),
       outcome,
       ...(cleanup === undefined ? {} : { cleanup }),
@@ -246,10 +352,13 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
       events,
     };
     try {
-      writeFileSync(join(work.outputDir, "recovery.json"), `${JSON.stringify(record, null, 2)}\n`, "utf-8");
+      writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`, "utf-8");
     } catch {
       // The record is evidence, not a gate: a results directory that cannot
       // take it must not crash the recovery that already ran.
     }
+    // `recovered` releases the route for the next run; every other outcome
+    // keeps the marker refusing admission until an operator reconciles.
+    settlePendingRecovery(work.fixture.routeId, outcome);
   })();
 }

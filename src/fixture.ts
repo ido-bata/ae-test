@@ -15,10 +15,12 @@ import { basename, dirname, join, resolve } from "node:path";
 import { AfterEffects, type HostTransport } from "@ido-bata/ae-a8n";
 
 import {
+  RouteAdmissionError,
   RouteGate,
   ROUTE_RUNNER_FAKE_HOST,
   ROUTE_RUNNER_REAL_HOST,
 } from "./admission/route-gate.js";
+import { pendingRecoveryReason } from "./recovery/pending.js";
 import {
   FAKE_TRANSPORT_KIND,
   REAL_TRANSPORT_KIND,
@@ -216,6 +218,13 @@ export class TestFixture {
       // unlisted route — including any transport kind this runner does not
       // recognize — is refused here, distinct from a test failure.
       this.#routeGate.admit(this.#routeId);
+      // A deferred recovery from an earlier run still owns this route
+      // until it records an outcome — unreconciled means zero launches,
+      // in this process or any other (issue #189).
+      const pending = pendingRecoveryReason(this.#routeId);
+      if (pending !== undefined) {
+        throw new RouteAdmissionError(this.#routeId, pending);
+      }
       const session = await AfterEffects.launch({
         sessionRoot: this.#info.outputDir,
         ...(this.#options.transport === undefined
@@ -266,6 +275,11 @@ export class TestFixture {
    */
   launchedSession(): AfterEffects | undefined {
     return this.#session;
+  }
+
+  /** The debug route this fixture's sessions launch on. */
+  get routeId(): string {
+    return this.#routeId;
   }
 
   /**

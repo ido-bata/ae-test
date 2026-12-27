@@ -448,12 +448,41 @@ export type RunSummary = {
   /** True when filters (or empty spec files) selected zero tests to run. */
   readonly noTestsSelected?: boolean;
   /**
+   * The absolute monotonic deadlines the run was given, echoed back so a
+   * reader (including a CLI parent on the same host — `process.hrtime` shares
+   * one epoch across processes) can compare recorded times against them.
+   * Absent when the run had no deadline.
+   */
+  readonly deadline?: RunDeadline;
+  /**
+   * Monotonic timestamp (`monotonicNowMs()`) taken when the run finished
+   * composing its final summary — immediately before the last `report.json`
+   * write. Deferred-recovery records quote the later receipt stamp as
+   * `returnedAtMs`; this field is the run's own finish time.
+   */
+  readonly finishedAtMs?: number;
+  /**
    * Suite circuit-breaker budget state at the end of the run (Issue #149):
    * consecutive damage, total recoveries, recovery time and the limits in
    * force. Present on every run — a clean suite reports zeroes, which is
    * itself the evidence that no recovery budget was consumed.
    */
   readonly circuitBreaker?: BudgetSnapshot;
+};
+
+/**
+ * Absolute monotonic deadlines for one run, in milliseconds from an arbitrary
+ * epoch (`process.hrtime.bigint()`). `timeoutMs` remains the per-test body
+ * operation budget; this object bounds the caller-visible wait, the stop
+ * drain, and ownership recovery without resetting an inherited budget.
+ */
+export type RunDeadline = {
+  /** Stop normal launch/body waits at this absolute monotonic time. */
+  readonly callerDeadlineMs: number;
+  /** Latest time an interrupted or timed-out body may still settle. */
+  readonly stopDeadlineMs: number;
+  /** Latest time launch settlement, teardown, and reporting may take. */
+  readonly recoveryDeadlineMs: number;
 };
 
 export type { RenderedFrame, TraceEvent };
