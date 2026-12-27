@@ -74,6 +74,11 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
   }, { once: true }));
   const suite = execute({
     files: [], resultsDir, transport, timeoutMs: left(), signal: controller.signal,
+    deadline: {
+      callerDeadlineMs: started + tMs,
+      stopDeadlineMs: started + tMs,
+      recoveryDeadlineMs: started + dMs,
+    },
   }, {
     id: generation, title: "managed fake round trip", file: fixedSpec, capabilities: [],
     skip: false, timeoutMs: undefined,

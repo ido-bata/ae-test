@@ -69,6 +69,7 @@ const PUBLIC_EXPORTS = [
   "loadConfigFile",
   "loadRouteRecord",
   "loadTestFiles",
+  "monotonicNowMs",
   "parseRouteRecord",
   "registeredTests",
   "run",
