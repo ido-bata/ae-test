@@ -398,3 +398,90 @@ describe("CLI deadline budgets", () => {
     expect(result.status).toBe(2);
   });
 });
+
+describe("CLI readback source", () => {
+  const resultsDir = (): string => join(dir, "results");
+  const projectsDir = (): string => join(dir, "projects");
+
+  function writeReadbackSpec(dirPath: string, name: string, body: string): string {
+    const path = join(dirPath, name);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(
+      path,
+      `import { test, expect } from ${JSON.stringify(DIST_URL)};\n${body}\n`,
+      "utf-8",
+    );
+    return path;
+  }
+
+  function baseArgs(spec: string): string[] {
+    return [
+      spec,
+      "--fake-host",
+      "--results-dir",
+      resultsDir(),
+      "--projects-dir",
+      projectsDir(),
+    ];
+  }
+
+  function report(): {
+    results: Array<{
+      status: string;
+      readbacks?: Array<{ verdict: string; reason: string }>;
+    }>;
+  } {
+    return JSON.parse(readFileSync(join(resultsDir(), "report.json"), "utf-8")) as {
+      results: Array<{
+        status: string;
+        readbacks?: Array<{ verdict: string; reason: string }>;
+      }>;
+    };
+  }
+
+  beforeEach(() => {
+    mkdirSync(projectsDir(), { recursive: true });
+    writeFileSync(join(projectsDir(), "fixture.aep"), "placeholder", "utf-8");
+  });
+
+  it("confirms createComp against the fake application model", () => {
+    const project = join(dir, "project");
+    const spec = writeReadbackSpec(
+      project,
+      "readback.spec.mjs",
+      `test("readback", async ({ ae, fixture, readback, expect }) => {
+        const p = await ae.openProject(fixture.project("fixture.aep"));
+        const { operation, verdict } = await readback.createComp(p, {
+          name: "Verified", width: 64, height: 64, duration: 5, frameRate: 30,
+        });
+        expect(operation.status).toBe("ok");
+        expect(verdict.verdict).toBe("confirmed");
+      });`,
+    );
+    const result = cli(baseArgs(spec), project);
+    expect(result.status, result.stderr).toBe(0);
+    const readbacks = report().results[0]?.readbacks;
+    expect(readbacks?.[0]?.verdict).toBe("confirmed");
+    expect(readbacks?.[0]?.reason).toBe("comp-created");
+  });
+
+  it("refutes createComp when the target name already exists", () => {
+    const project = join(dir, "project");
+    const spec = writeReadbackSpec(
+      project,
+      "readback.spec.mjs",
+      `test("readback", async ({ ae, fixture, readback, expect }) => {
+        const p = await ae.openProject(fixture.project("fixture.aep"));
+        await p.createComp({ name: "Verified", width: 64, height: 64, duration: 5, frameRate: 30 });
+        const { verdict } = await readback.createComp(p, {
+          name: "Verified", width: 64, height: 64, duration: 5, frameRate: 30,
+        });
+        expect(verdict.verdict).toBe("refuted");
+      });`,
+    );
+    const result = cli(baseArgs(spec), project);
+    expect(result.status, result.stderr).toBe(0);
+    expect(report().results[0]?.readbacks?.[0]?.verdict).toBe("refuted");
+    expect(report().results[0]?.readbacks?.[0]?.reason).toBe("target-preexists");
+  });
+});

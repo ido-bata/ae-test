@@ -11,7 +11,7 @@
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 
-import type { HostTransport } from "@ido-bata/ae-a8n";
+import type { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
 
 import {
   CONFIG_FILE_NAME,
@@ -24,6 +24,7 @@ import {
 } from "./config.js";
 import { exitCodeFor, formatRun } from "./reporting/report.js";
 import { monotonicNowMs, run, type RunDeadline, type RunOptions } from "./runner.js";
+import type { ReadbackSourceFactory } from "./types.js";
 
 const USAGE = `ae-test [files...|--spec <glob>...] [options]
 
@@ -436,7 +437,9 @@ async function main(): Promise<number> {
     ...(config.circuitBreaker === undefined
       ? {}
       : { circuitBreaker: config.circuitBreaker }),
-    ...(transport === undefined ? {} : { transport }),
+    ...(transport === undefined
+      ? {}
+      : { transport, readback: fakeAppReadbackSource(transport) }),
     ...(options.conformance === true
       ? {
           conformance: {
@@ -515,7 +518,35 @@ async function main(): Promise<number> {
   return interrupt.signal.aborted ? 130 : exitCodeFor(summary);
 }
 
-async function createFakeTransport(): Promise<HostTransport> {
+/**
+ * The fake host's own application model as an `IndependentReadbackSource`
+ * (#187): snapshots read `transport.app.project` directly, never through
+ * `session.call` or the request/result files the operation's send path
+ * uses. Fake runs only — a real host has no equivalent channel until an
+ * independent acquisition path is qualified (ae-a8n #675 U3–U4).
+ */
+function fakeAppReadbackSource(
+  transport: FakeAfterEffectsTransport,
+): ReadbackSourceFactory {
+  return (session) => ({
+    kind: "fake-app-model",
+    snapshot() {
+      return Promise.resolve({
+        epoch: session.traceEvents.at(-1)?.epoch ?? null,
+        comps: transport.app.project._comps().map((comp) => ({
+          name: comp.name,
+          width: comp.width,
+          height: comp.height,
+          duration: comp.duration,
+          frameRate: comp.frameRate,
+          layerCount: comp.numLayers,
+        })),
+      });
+    },
+  });
+}
+
+async function createFakeTransport(): Promise<FakeAfterEffectsTransport> {
   // Imported lazily: a real run should not pay for the fake, and the fake is
   // only meaningful in this repository's own tests.
   const { FakeAfterEffectsTransport } = await import("@ido-bata/ae-a8n/testing");
