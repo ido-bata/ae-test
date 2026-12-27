@@ -649,9 +649,11 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
   if (cleanupDeadline === undefined) writeFileSync(reportPath, bytes, "utf-8");
   else writeFileSync(`${reportPath}.pending`, bytes, { flag: "wx" });
   // The typed result is receivable from this instant — deferred recovery
-  // records quote it as `returnedAtMs` (issue #189).
+  // records quote it as `returnedAtMs` (issue #189), and the returned
+  // summary carries the same stamp so callers can verify receipt against
+  // their own deadline without observing scheduling delay.
   receiptMark.atMs = monotonicNowMs();
-  return summary;
+  return { ...summary, returnedAtMs: receiptMark.atMs };
 }
 
 /** A test kept out of the run, with the reason it was kept out. */

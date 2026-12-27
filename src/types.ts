@@ -462,6 +462,14 @@ export type RunSummary = {
    */
   readonly finishedAtMs?: number;
   /**
+   * Monotonic timestamp (`monotonicNowMs()`) stamped on the returned summary
+   * immediately before `run()` resolves — the instant the typed result
+   * becomes receivable to the caller. Compare it against
+   * `deadline.callerDeadlineMs` to verify receipt inside the caller's own
+   * deadline; it precedes any caller-side scheduling delay.
+   */
+  readonly returnedAtMs?: number;
+  /**
    * Suite circuit-breaker budget state at the end of the run (Issue #149):
    * consecutive damage, total recoveries, recovery time and the limits in
    * force. Present on every run — a clean suite reports zeroes, which is

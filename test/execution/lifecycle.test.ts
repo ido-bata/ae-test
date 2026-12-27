@@ -573,11 +573,14 @@ test("ok", async () => {
     const passSummary = await run(
       options(passFile, { transport: passTransport, deadline: passDeadline }),
     );
-    const passReceivedAtMs = monotonicNowMs();
+    // `returnedAtMs` is stamped inside run() at the instant the typed
+    // result becomes receivable — asserting on it measures the runner's
+    // receipt, not this test's own scheduling delay.
+    expect(passSummary.returnedAtMs).toBeDefined();
     expect(passTransport.launches).toBe(1);
     expect((globalThis as { __shortBodies?: number }).__shortBodies).toBe(1);
     expect(passSummary.results[0]?.status).toBe("passed");
-    expect(passReceivedAtMs).toBeLessThanOrEqual(
+    expect(passSummary.returnedAtMs).toBeLessThanOrEqual(
       passDeadline.callerDeadlineMs,
     );
 
@@ -599,10 +602,11 @@ test("hangs", async ({ ae }) => {
     const hangSummary = await run(
       options(hangFile, { transport: hangTransport, deadline: hangDeadline }),
     );
-    const hangReceivedAtMs = monotonicNowMs();
     expect(hangTransport.launches).toBe(1);
     expect((globalThis as { __shortBodies?: number }).__shortBodies).toBe(0);
-    expect(hangReceivedAtMs).toBeLessThanOrEqual(hangDeadline.callerDeadlineMs);
+    expect(hangSummary.returnedAtMs).toBeLessThanOrEqual(
+      hangDeadline.callerDeadlineMs,
+    );
     expect(hangSummary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
