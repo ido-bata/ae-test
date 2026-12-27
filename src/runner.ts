@@ -63,6 +63,7 @@ import {
   type FailureRecovery,
   type IndependentReadbackSource,
   type ReadbackSourceFactory,
+  type RunDeadline,
   type RunSummary,
   type SessionFacts,
   type TestContext,
@@ -74,20 +75,8 @@ import {
 
 export const DEFAULT_RESULTS_DIR = ".ae-test-results";
 
-/**
- * Absolute monotonic deadlines for one run, in milliseconds from an arbitrary
- * epoch (`process.hrtime.bigint()`). `timeoutMs` remains the per-test body
- * operation budget; this object bounds the caller-visible wait, the stop
- * drain, and ownership recovery without resetting an inherited budget.
- */
-export type RunDeadline = {
-  /** Stop normal launch/body waits at this absolute monotonic time. */
-  readonly callerDeadlineMs: number;
-  /** Latest time an interrupted or timed-out body may still settle. */
-  readonly stopDeadlineMs: number;
-  /** Latest time launch settlement, teardown, and reporting may take. */
-  readonly recoveryDeadlineMs: number;
-};
+/** `RunDeadline` lives in types.ts so `RunSummary` can echo it back. */
+export type { RunDeadline } from "./types.js";
 
 /** Current value on the same monotonic clock `RunDeadline` uses. */
 export { monotonicNowMs } from "./recovery/clock.js";
@@ -279,6 +268,22 @@ const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
 const TEARDOWN_MARGIN_MS = 30_000;
 const MIN_TEARDOWN_TIMEOUT_MS = 30_000;
 
+/**
+ * Headroom reserved inside `callerDeadlineMs` for the return path (issue
+ * #189). Once a caller-facing wait is cut, the runner still has to build
+ * the typed failure, collect evidence, persist `report.json` and hand the
+ * result back — work the caller's deadline must also cover. Waits therefore
+ * stop at `callerDeadlineMs - RETURN_HEADROOM_MS` so the actual receipt
+ * lands inside the caller's own deadline instead of at its edge. A budget
+ * smaller than the headroom leaves no wait window at all: the run fails
+ * typed and fast rather than promising a receipt it cannot make.
+ */
+const RETURN_HEADROOM_MS = 1_000;
+
+function callerWaitDeadlineMs(deadline: RunDeadline): number {
+  return deadline.callerDeadlineMs - RETURN_HEADROOM_MS;
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
@@ -435,6 +440,9 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
   // leaves the evidence collected so far. `partial` marks those snapshots;
   // the final write below drops it.
   const results: TestResult[] = [];
+  // Stamped once the final report is on disk: deferred-recovery records read
+  // it as the run's actual receipt time on the shared monotonic clock.
+  const receiptMark: { atMs: number | undefined } = { atMs: undefined };
   // The suite circuit breaker (Issue #150) replaces the old blanket
   // hostUnknown block: an environment-damage result is assessed against the
   // decision table, and only a non-`continue` verdict stops later tests.
@@ -494,7 +502,7 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
     const deadlineExpired =
       options.deadline !== undefined &&
       results.length > 0 &&
-      monotonicNowMs() >= options.deadline.callerDeadlineMs;
+      monotonicNowMs() >= callerWaitDeadlineMs(options.deadline);
     const blockReason =
       envBlock ??
       continuationHalt?.reason ??
@@ -535,6 +543,7 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
       onLaunchSettled: settlePendingRecovery,
       runId,
       routeGate,
+      receiptAtMs: () => receiptMark.atMs,
       ...(options.readback === undefined ? {} : { readback: options.readback }),
     });
     const damage = envDamageInput(result);
@@ -575,6 +584,8 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
     durationMs: Date.now() - began,
     resultsDir,
     reportPath,
+    finishedAtMs: monotonicNowMs(),
+    ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
     circuitBreaker: breaker.snapshot(),
     // Filters that matched nothing must not read as a green run.
     ...(declared.length === 0 ? { noTestsSelected: true } : {}),
@@ -596,6 +607,9 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
   const bytes = `${JSON.stringify(summary, null, 2)}\n`;
   if (cleanupDeadline === undefined) writeFileSync(reportPath, bytes, "utf-8");
   else writeFileSync(`${reportPath}.pending`, bytes, { flag: "wx" });
+  // The typed result is receivable from this instant — deferred recovery
+  // records quote it as `returnedAtMs` (issue #189).
+  receiptMark.atMs = monotonicNowMs();
   return summary;
 }
 
@@ -744,6 +758,8 @@ type OneTestOptions = {
   routeGate: RouteGate;
   /** Independent readback source (or per-session factory) for `context.readback`. */
   readback?: IndependentReadbackSource | ReadbackSourceFactory;
+  /** Reads the run's actual receipt stamp; see `receiptMark` in runSuite. */
+  receiptAtMs?: () => number | undefined;
 };
 
 async function runOne(
@@ -828,7 +844,7 @@ async function runOne(
     }
     if (
       options.deadline !== undefined &&
-      monotonicNowMs() >= options.deadline.callerDeadlineMs
+      monotonicNowMs() >= callerWaitDeadlineMs(options.deadline)
     ) {
       throw new RunDeadlineError("launch", "caller");
     }
@@ -1015,14 +1031,14 @@ async function runOne(
           : Math.min(
               configuredDrainMs,
               Math.max(0, Math.floor(options.deadline.stopDeadlineMs - monotonicNowMs())),
-              Math.max(0, Math.floor(options.deadline.callerDeadlineMs - monotonicNowMs())),
+              Math.max(0, Math.floor(callerWaitDeadlineMs(options.deadline) - monotonicNowMs())),
             );
       const deadline = Date.now() + stopRemainingMs;
       while (
         !bodySettled &&
         Date.now() < deadline &&
         (options.deadline === undefined ||
-          monotonicNowMs() < options.deadline.callerDeadlineMs)
+          monotonicNowMs() < callerWaitDeadlineMs(options.deadline))
       ) {
         await delay(Math.min(50, Math.max(deadline - Date.now(), 1)));
       }
@@ -1094,7 +1110,7 @@ async function runOne(
         launch: deferredLaunch,
         body: bodyStarted && !bodySettled ? bodyPromise : undefined,
         teardown: deferredTeardown,
-        returnedAtMs: monotonicNowMs(),
+        receiptAtMs: options.receiptAtMs ?? (() => undefined),
       };
       void trackDeferredRecovery(work);
       deferredRecoveryPending = true;
@@ -1216,7 +1232,10 @@ async function launchSession(
   deadline: RunDeadline | undefined,
   deferRecovery?: (launching: Promise<AfterEffects>) => void,
 ): Promise<AfterEffects> {
-  if (deadline !== undefined && monotonicNowMs() >= deadline.callerDeadlineMs) {
+  if (
+    deadline !== undefined &&
+    monotonicNowMs() >= callerWaitDeadlineMs(deadline)
+  ) {
     throw new RunDeadlineError("launch", "caller");
   }
   const launching = fixture.session();
@@ -1233,7 +1252,7 @@ async function launchSession(
       signal?.addEventListener("abort", onAbort, { once: true });
     }
     if (deadline !== undefined) {
-      const callerRemainingMs = deadline.callerDeadlineMs - monotonicNowMs();
+      const callerRemainingMs = callerWaitDeadlineMs(deadline) - monotonicNowMs();
       if (callerRemainingMs <= 0) {
         rejectPromise(new RunDeadlineError("launch", "caller"));
         return;
@@ -1343,7 +1362,7 @@ function withBudget<T>(
       signal?.removeEventListener("abort", onAbort);
     };
     if (deadline !== undefined) {
-      const callerRemainingMs = deadline.callerDeadlineMs - monotonicNowMs();
+      const callerRemainingMs = callerWaitDeadlineMs(deadline) - monotonicNowMs();
       if (callerRemainingMs <= 0) {
         cleanup();
         rejectPromise(new RunDeadlineError("body", "caller"));
@@ -1441,7 +1460,10 @@ async function boundedTeardown(
   const teardown = fixture.teardown();
   let timer: NodeJS.Timeout | undefined;
   let callerTimer: NodeJS.Timeout | undefined;
-  const callerDeadlineMs = options.deadline?.callerDeadlineMs;
+  const callerWaitMs =
+    options.deadline === undefined
+      ? undefined
+      : callerWaitDeadlineMs(options.deadline);
   const expired = new Promise<CleanupOutcome>((resolvePromise) => {
     timer = setTimeout(
       () =>
@@ -1457,10 +1479,10 @@ async function boundedTeardown(
   // one: when it expires the wait moves to the deferred tracker while this
   // same close keeps running (issue #189).
   const callerExpired =
-    callerDeadlineMs === undefined || !hadSession
+    callerWaitMs === undefined || !hadSession
       ? undefined
       : new Promise<DeferredTeardown>((resolvePromise) => {
-          const left = callerDeadlineMs - monotonicNowMs();
+          const left = callerWaitMs - monotonicNowMs();
           if (left <= 0) {
             resolvePromise({ deferred: true, teardown });
             return;

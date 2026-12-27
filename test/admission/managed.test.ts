@@ -84,7 +84,16 @@ it("binds a single inherited channel and never renews a managed cleanup budget",
     child.send({ until: started + tMs, mode });
     expect((await done)[0]).toBe(0);
     await drained;
-    expect(text).toContain(mode === "passed" ? "passed" : "refused");
+    // A "stalled" teardown never answers: the runner returns its typed
+    // failure inside the caller deadline and the deferred tracker keeps the
+    // close bounded by the same recovery deadline (issue #189), so the
+    // managed handoff completes with an honest failed result instead of
+    // being refused for overrunning the budget. "late" still blocks past
+    // the deadline inside the teardown call itself and is refused as before.
+    const completed = mode === "passed" || mode === "stalled";
+    expect(text).toContain(
+      mode === "passed" ? "passed" : completed ? "failed" : "refused",
+    );
     if (mode === "silent") expect(Number(process.hrtime.bigint()) / 1e6 - started).toBeLessThan(1500);
     if (["silent", "changed", "disconnect"].includes(mode)) {
       expect(sent).toBe(0);
@@ -94,8 +103,10 @@ it("binds a single inherited channel and never renews a managed cleanup budget",
       if (mode !== "passed") {
         if (mode.startsWith("write-")) expect(text).toContain("final-write");
         if (mode === "late" || mode === "stalled") expect(text).toContain("cleanup");
-        expect(JSON.parse(readFileSync(join(output, generation, "report.json"), "utf8"))).toMatchObject({ partial: true });
-      } else expect(JSON.parse(readFileSync(join(output, generation, "report.json"), "utf8"))).not.toHaveProperty("partial");
+      }
+      const report = JSON.parse(readFileSync(join(output, generation, "report.json"), "utf8")) as Record<string, unknown>;
+      if (completed) expect(report).not.toHaveProperty("partial");
+      else expect(report).toMatchObject({ partial: true });
     }
   }
-}, 60000);
+}, 180000);

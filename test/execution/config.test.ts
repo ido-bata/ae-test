@@ -10,8 +10,16 @@
  * the same way `tarball-check.js` does, against the fake host only.
  */
 
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,6 +33,7 @@ import {
   discoverSpecs,
   findConfigFile,
   loadConfigFile,
+  monotonicNowMs,
 } from "../../dist/index.js";
 
 const CLI = resolve(import.meta.dirname, "..", "..", "dist", "cli.js");
@@ -483,5 +492,196 @@ describe("CLI readback source", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(report().results[0]?.readbacks?.[0]?.verdict).toBe("refuted");
     expect(report().results[0]?.readbacks?.[0]?.reason).toBe("target-preexists");
+  });
+});
+
+describe("CLI deferred recovery", () => {
+  /**
+   * The audit contract for issue #189, proven across real processes: the
+   * parent observes `report.json` on disk (the actual receipt), compares it
+   * against the echoed `deadline.callerDeadlineMs` on the shared monotonic
+   * clock, watches a second CLI invocation get refused while recovery is
+   * in flight, and sees the route released only after `recovered`.
+   */
+  function cliAsync(args: readonly string[], cwd: string, pendingDir: string) {
+    const child = spawn(process.execPath, [CLI, ...args], {
+      cwd,
+      env: { ...process.env, AE_TEST_PENDING_DIR: pendingDir },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf-8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf-8");
+    });
+    const done = new Promise<number | null>((resolvePromise) => {
+      child.on("exit", (code) => resolvePromise(code));
+    });
+    return { done, stdout: () => stdout, stderr: () => stderr };
+  }
+
+  function findRecoveryJson(root: string): string | undefined {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const path = join(root, entry.name);
+      if (entry.isDirectory()) {
+        const found = findRecoveryJson(path);
+        if (found !== undefined) {
+          return found;
+        }
+      } else if (entry.name === "recovery.json") {
+        return path;
+      }
+    }
+    return undefined;
+  }
+
+  /** Polls until `report.json` exists without the `partial` flag. */
+  async function awaitFinalReport(
+    resultsDir: string,
+    timeoutMs = 15_000,
+  ): Promise<{ deadline?: { callerDeadlineMs: number }; finishedAtMs?: number }> {
+    const until = Date.now() + timeoutMs;
+    for (;;) {
+      const path = join(resultsDir, "report.json");
+      if (existsSync(path)) {
+        try {
+          const report = JSON.parse(readFileSync(path, "utf-8")) as {
+            partial?: boolean;
+            deadline?: { callerDeadlineMs: number };
+            finishedAtMs?: number;
+          };
+          if (report.partial !== true) {
+            return report;
+          }
+        } catch {
+          // mid-write; poll again
+        }
+      }
+      if (Date.now() >= until) {
+        throw new Error("final report.json was not written");
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
+    }
+  }
+
+  it("returns inside the caller deadline, refuses a concurrent CLI, then readmits", async () => {
+    const project = join(dir, "project");
+    const pendingDir = join(dir, "pending");
+    mkdirSync(pendingDir, { recursive: true });
+    const spec = join(project, "hang.spec.mjs");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(
+      spec,
+      `import { test, expect } from ${JSON.stringify(DIST_URL)};\n` +
+        `test("hangs", async () => { await new Promise(() => {}); });\n`,
+      "utf-8",
+    );
+
+    const firstDir = join(dir, "results-1");
+    const first = cliAsync(
+      [
+        spec,
+        "--fake-host",
+        "--results-dir",
+        firstDir,
+        "--deadline-caller",
+        "1500",
+        "--deadline-stop",
+        "8000",
+        "--deadline-recovery",
+        "12000",
+      ],
+      project,
+      pendingDir,
+    );
+
+    // The parent observes the report the moment it lands — that observation
+    // is the caller's actual receipt, on the same monotonic clock the CLI
+    // echoed into `deadline`.
+    const report = await awaitFinalReport(firstDir);
+    const receiptAtMs = monotonicNowMs();
+    expect(report.deadline).toBeDefined();
+    expect(receiptAtMs).toBeLessThanOrEqual(
+      report.deadline?.callerDeadlineMs ?? 0,
+    );
+    expect(report.finishedAtMs ?? Infinity).toBeLessThanOrEqual(
+      report.deadline?.callerDeadlineMs ?? 0,
+    );
+
+    // While the first CLI's tracker still owns the route — the body drain
+    // runs until the stop deadline — a second CLI process is refused before
+    // it can launch anything.
+    const secondDir = join(dir, "results-2");
+    const second = cliAsync(
+      [
+        spec,
+        "--fake-host",
+        "--results-dir",
+        secondDir,
+        "--deadline-caller",
+        "8000",
+        "--deadline-stop",
+        "8100",
+        "--deadline-recovery",
+        "8200",
+      ],
+      project,
+      pendingDir,
+    );
+    const secondCode = await second.done;
+    expect(secondCode).toBe(1);
+    const secondReport = JSON.parse(
+      readFileSync(join(secondDir, "report.json"), "utf-8"),
+    ) as {
+      results: Array<{
+        status: string;
+        failure?: { name?: string; admission?: { reason?: string } };
+        session?: { launched?: boolean };
+      }>;
+    };
+    expect(secondReport.results[0]?.failure?.name).toBe("RouteAdmissionError");
+    expect(secondReport.results[0]?.failure?.admission?.reason).toMatch(
+      /deferred recovery/,
+    );
+    expect(secondReport.results[0]?.session?.launched).toBe(false);
+
+    // The first run finishes its drain, tears down, and exits nonzero.
+    expect(await first.done).toBe(1);
+
+    // recovery.json separates receipt from recovery finish.
+    const recordPath = findRecoveryJson(firstDir);
+    expect(recordPath).toBeDefined();
+    const record = JSON.parse(readFileSync(recordPath as string, "utf-8")) as {
+      outcome?: string;
+      returnedAtMs?: number | null;
+      finishedAtMs?: number;
+    };
+    expect(record.outcome).toBe("recovered");
+    expect(record.returnedAtMs).not.toBeNull();
+    expect(record.returnedAtMs as number).toBeLessThanOrEqual(
+      report.deadline?.callerDeadlineMs ?? 0,
+    );
+    expect(record.finishedAtMs as number).toBeGreaterThan(
+      record.returnedAtMs as number,
+    );
+
+    // Once the outcome is `recovered` the route is released: a third CLI
+    // launches and passes.
+    const okSpec = join(project, "ok.spec.mjs");
+    writeFileSync(
+      okSpec,
+      `import { test, expect } from ${JSON.stringify(DIST_URL)};\n` +
+        `test("passes", async () => { expect(1).toBe(1); });\n`,
+      "utf-8",
+    );
+    const third = cliAsync(
+      [okSpec, "--fake-host", "--results-dir", join(dir, "results-3")],
+      project,
+      pendingDir,
+    );
+    expect(await third.done, third.stderr()).toBe(0);
   });
 });

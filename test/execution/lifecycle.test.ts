@@ -34,12 +34,17 @@ function readReport(): ReportSnapshot {
 let resultsDir: string;
 let specsDir: string;
 let projectDir: string;
+let pendingDir: string;
 let extraDirs: string[] = [];
+let savedPendingDir: string | undefined;
 
 beforeEach(() => {
   resultsDir = mkdtempSync(join(tmpdir(), "ae-test-lifecycle-"));
   specsDir = mkdtempSync(join(tmpdir(), "ae-test-specs-"));
   projectDir = mkdtempSync(join(tmpdir(), "ae-test-projects-"));
+  pendingDir = mkdtempSync(join(tmpdir(), "ae-test-pending-"));
+  savedPendingDir = process.env.AE_TEST_PENDING_DIR;
+  process.env.AE_TEST_PENDING_DIR = pendingDir;
   extraDirs = [];
   writeFileSync(join(projectDir, "fixture.aep"), "placeholder");
   for (const key of [
@@ -58,7 +63,12 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const dir of [resultsDir, specsDir, projectDir, ...extraDirs]) {
+  if (savedPendingDir === undefined) {
+    delete process.env.AE_TEST_PENDING_DIR;
+  } else {
+    process.env.AE_TEST_PENDING_DIR = savedPendingDir;
+  }
+  for (const dir of [resultsDir, specsDir, projectDir, pendingDir, ...extraDirs]) {
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -115,7 +125,7 @@ function deadlineIn(callerMs: number, stopMs: number, recoveryMs: number): RunDe
 
 type RecoveryRecord = {
   outcome?: string;
-  returnedAtMs?: number;
+  returnedAtMs?: number | null;
   finishedAtMs?: number;
   deadlines?: {
     callerDeadlineMs?: number;
@@ -143,12 +153,20 @@ function recoveryFiles(dir: string): string[] {
  * already returned (issue #189): poll for it instead of expecting the
  * report itself to change.
  */
-async function awaitRecoveryRecord(timeoutMs = 10_000): Promise<RecoveryRecord> {
+async function awaitRecoveryRecord(
+  timeoutMs = 10_000,
+  until?: (record: RecoveryRecord) => boolean,
+): Promise<RecoveryRecord> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const files = recoveryFiles(resultsDir);
     if (files.length > 0) {
-      return JSON.parse(readFileSync(files[0] as string, "utf-8")) as RecoveryRecord;
+      const record = JSON.parse(
+        readFileSync(files[0] as string, "utf-8"),
+      ) as RecoveryRecord;
+      if (until === undefined || until(record)) {
+        return record;
+      }
     }
     if (Date.now() >= deadline) {
       throw new Error("recovery.json was not written");
@@ -380,24 +398,24 @@ test("second", async ({ ae }) => { await ae.version(); });
 `,
     );
     const transport = new NeverLaunchTransport();
-    const began = monotonicNowMs();
+    const deadline = deadlineIn(2_000, 2_200, 3_500);
     const summary = await run(
       options(file, {
         transport,
         // Deadlines are absolute from before run(), so they must also cover
         // spec loading before the launch is even attempted.
-        deadline: deadlineIn(2_000, 2_200, 3_500),
+        deadline,
         teardownTimeoutMs: 50,
         drainTimeoutMs: 50,
         timeoutMs: 30_000,
       }),
     );
-    const elapsedMs = monotonicNowMs() - began;
+    const returnedAtMs = monotonicNowMs();
 
     // The caller gets its typed result inside its own deadline — before the
     // recovery deadline, not after waiting for launch settlement (issue
     // #189). The launch itself is still in flight and stays owned.
-    expect(elapsedMs).toBeLessThan(3_400);
+    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
     expect(transport.launches).toBe(1);
     expect(transport.closed).toBe(false);
     expect(summary.results[0]).toMatchObject({
@@ -438,7 +456,10 @@ test("second", async ({ ae }) => { await ae.version(); });
     );
     const transport = new GatedLaunchTransport();
     const deadline = deadlineIn(2_000, 2_200, 4_500);
-    const pending = run(
+    // Stamp the receipt inside the promise chain: the test below sleeps
+    // past the caller deadline before releasing the launch, so measuring
+    // after `await` would record the test's own wake-up, not run()'s return.
+    const observed = run(
       options(file, {
         transport,
         deadline,
@@ -446,7 +467,7 @@ test("second", async ({ ae }) => { await ae.version(); });
         drainTimeoutMs: 50,
         timeoutMs: 30_000,
       }),
-    );
+    ).then((summary) => ({ summary, returnedAtMs: monotonicNowMs() }));
     // Wait for the launch to be in flight, then release it only after the
     // caller deadline has passed but inside the recovery deadline.
     for (let i = 0; i < 500 && transport.launches === 0; i += 1) {
@@ -458,12 +479,12 @@ test("second", async ({ ae }) => { await ae.version(); });
       await new Promise((resolvePromise) => setTimeout(resolvePromise, releaseAt));
     }
     transport.release();
-    const summary = await pending;
-    const returnedAtMs = monotonicNowMs();
+    const { summary, returnedAtMs } = await observed;
 
     // run() did not wait for the late settlement: the typed result returned
-    // inside the recovery window with recovery marked pending (issue #189).
-    expect(returnedAtMs).toBeLessThan(deadline.recoveryDeadlineMs);
+    // inside the caller deadline — the recovery deadline is a separate,
+    // later bound the tracker alone may use (issue #189).
+    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
@@ -536,22 +557,22 @@ test("hangs", async () => { await globalThis.__gate3; });
       release = resolvePromise;
     });
     const transport = new FakeAfterEffectsTransport();
-    const began = monotonicNowMs();
+    const deadline = deadlineIn(2_000, 3_000, 5_000);
     const summary = await run(
       options(file, {
         transport,
-        deadline: deadlineIn(2_000, 3_000, 5_000),
+        deadline,
         timeoutMs: 30_000,
         drainTimeoutMs: 30_000,
         teardownTimeoutMs: 200,
       }),
     );
-    const elapsedMs = monotonicNowMs() - began;
+    const returnedAtMs = monotonicNowMs();
 
     // The caller deadline stops the wait — not the drain: run() returns
     // before the stop deadline while the body is still in flight, and the
     // deferred tracker owns the drain + teardown (issue #189).
-    expect(elapsedMs).toBeLessThan(2_900);
+    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
@@ -574,6 +595,186 @@ test("hangs", async () => { await globalThis.__gate3; });
     );
     expect(transport.closed).toBe(true);
     release();
+  });
+
+  it("records the actual receipt separately from the recovery finish", async () => {
+    const file = writeSpec(
+      "receipt.spec.ts",
+      `
+      test("first", async ({ ae }) => { await ae.version(); });
+      `,
+    );
+    const transport = new NeverLaunchTransport();
+    const deadline = deadlineIn(1_600, 1_900, 3_400);
+    const summary = await run(
+      options(file, {
+        transport,
+        deadline,
+        teardownTimeoutMs: 50,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    const returnedAtMs = monotonicNowMs();
+
+    // The caller's receipt precedes the recovery finish on the same clock,
+    // and both sit inside their own bounds — never conflated (issue #189).
+    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    const record = await awaitRecoveryRecord();
+    expect(record.outcome).toBe("quarantined");
+    expect(record.returnedAtMs).not.toBeNull();
+    expect(record.returnedAtMs as number).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs,
+    );
+    // The record quotes the suite's receipt stamp — the same instant the
+    // caller's await resolved, not a tracker-side approximation.
+    const receiptGapMs = returnedAtMs - (record.returnedAtMs as number);
+    expect(receiptGapMs).toBeGreaterThanOrEqual(0);
+    expect(receiptGapMs).toBeLessThan(1_000);
+    expect(record.finishedAtMs as number).toBeGreaterThan(
+      record.returnedAtMs as number,
+    );
+    expect(summary.deadline).toEqual(deadline);
+    expect(summary.finishedAtMs).toBeLessThanOrEqual(returnedAtMs + 50);
+  });
+
+  it("refuses reentry while recovery is in flight, then admits after it recovers", async () => {
+    const file = writeSpec(
+      "reentry.spec.ts",
+      `
+      test("first", async ({ ae }) => { await ae.version(); });
+      `,
+    );
+    const transport = new GatedLaunchTransport();
+    const deadline = deadlineIn(2_000, 2_200, 4_500);
+    const pending = run(
+      options(file, {
+        transport,
+        deadline,
+        teardownTimeoutMs: 200,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    for (let i = 0; i < 500 && transport.launches === 0; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(transport.launches).toBe(1);
+    const summary = await pending;
+    expect(summary.results[0]?.failure?.recovery?.pending).toBe(true);
+
+    // While the tracker still owns the launch, a separate run on the same
+    // route is refused before it can launch — in this process (issue #189).
+    const blockedDir = mkdtempSync(join(tmpdir(), "ae-test-reentry-"));
+    extraDirs.push(blockedDir);
+    const blockedTransport = new GatedLaunchTransport();
+    const blocked = await run(
+      options(file, { transport: blockedTransport, resultsDir: blockedDir }),
+    );
+    expect(blockedTransport.launches).toBe(0);
+    expect(blocked.results[0]?.failure?.name).toBe("RouteAdmissionError");
+    expect(blocked.results[0]?.failure?.admission?.reason).toMatch(
+      /deferred recovery/,
+    );
+
+    // The launch settles inside recovery; once the outcome is `recovered`
+    // the route is released and the next run launches normally.
+    transport.release();
+    const record = await awaitRecoveryRecord();
+    expect(record.outcome).toBe("recovered");
+    const admittedDir = mkdtempSync(join(tmpdir(), "ae-test-readmit-"));
+    extraDirs.push(admittedDir);
+    const admitted = await run(
+      options(file, { resultsDir: admittedDir }),
+    );
+    expect(admitted.results[0]?.status).toBe("passed");
+  });
+
+  it("keeps refusing reentry after an unreconciled outcome", async () => {
+    const file = writeSpec(
+      "quarantine-reentry.spec.ts",
+      `
+      test("first", async ({ ae }) => { await ae.version(); });
+      `,
+    );
+    const transport = new NeverLaunchTransport();
+    await run(
+      options(file, {
+        transport,
+        deadline: deadlineIn(1_600, 2_200, 3_200),
+        teardownTimeoutMs: 50,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    const record = await awaitRecoveryRecord(8_000);
+    expect(record.outcome).toBe("quarantined");
+
+    // The recovery already finished — the marker stays and keeps refusing
+    // until an operator verifies closure and removes it.
+    const nextDir = mkdtempSync(join(tmpdir(), "ae-test-reentry-"));
+    extraDirs.push(nextDir);
+    const nextTransport = new GatedLaunchTransport();
+    const next = await run(
+      options(file, { transport: nextTransport, resultsDir: nextDir }),
+    );
+    expect(nextTransport.launches).toBe(0);
+    expect(next.results[0]?.failure?.admission?.reason).toMatch(
+      /unreconciled deferred recovery/,
+    );
+  });
+
+  it("retains ownership and still tears down a launch that settles after the recovery deadline", async () => {
+    const file = writeSpec(
+      "late-settle.spec.ts",
+      `
+      test("first", async ({ ae }) => { await ae.version(); });
+      `,
+    );
+    const transport = new GatedLaunchTransport();
+    await run(
+      options(file, {
+        transport,
+        deadline: deadlineIn(1_600, 2_400, 3_400),
+        teardownTimeoutMs: 200,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    const record = await awaitRecoveryRecord(8_000);
+    expect(record.outcome).toBe("quarantined");
+    expect(record.events?.map((event) => event.kind)).toContain(
+      "launch-unresolved",
+    );
+    expect(transport.closed).toBe(false);
+
+    // The launch settles only now — after the recovery deadline. Ownership
+    // was retained: the session is closed through the same fixture and the
+    // record is amended rather than abandoned (issue #189).
+    transport.release();
+    const amended = await awaitRecoveryRecord(
+      8_000,
+      (candidate) =>
+        candidate.events?.some((event) => event.kind === "teardown-late") ===
+        true,
+    );
+    expect(amended.events?.map((event) => event.kind)).toEqual(
+      expect.arrayContaining(["launch-settled-late", "teardown-late"]),
+    );
+    expect(transport.closed).toBe(true);
+
+    // The outcome stays quarantined: the late close does not silently
+    // reconcile the route.
+    const nextDir = mkdtempSync(join(tmpdir(), "ae-test-reentry-"));
+    extraDirs.push(nextDir);
+    const nextTransport = new GatedLaunchTransport();
+    const next = await run(
+      options(file, { transport: nextTransport, resultsDir: nextDir }),
+    );
+    expect(nextTransport.launches).toBe(0);
+    expect(next.results[0]?.failure?.admission?.reason).toMatch(
+      /unreconciled deferred recovery/,
+    );
   });
 });
 
