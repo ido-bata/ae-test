@@ -8,7 +8,14 @@
  * closed.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -193,5 +200,87 @@ describe("fail-closed admission", () => {
     );
     expect(pendingRecoveryReason("route-l")).toBeUndefined();
     expect(existsSync(legacy)).toBe(true);
+  });
+
+  it("refuses admission when the store reads but cannot accept a claim", () => {
+    // Readable directory, unwritable: a deferred recovery could not leave
+    // a cross-process hold, so the run must be refused before launch.
+    chmodSync(markerDir, 0o555);
+    try {
+      const reason = pendingRecoveryReason("route-m");
+      expect(reason).toContain("not writable");
+    } finally {
+      chmodSync(markerDir, 0o755);
+    }
+    // Once writable again, admission succeeds — the probe leaves nothing.
+    expect(pendingRecoveryReason("route-m")).toBeUndefined();
+  });
+
+  it("refuses markers whose schema is not the valid claim shape", () => {
+    const dir = join(markerDir, "route-n");
+    mkdirSync(dir, { recursive: true });
+    const base = {
+      routeId: "route-n",
+      testId: "t",
+      pid: 1,
+      outputDir: "/tmp/x",
+      callerDeadlineMs: 0,
+      stopDeadlineMs: 0,
+      recoveryDeadlineMs: monotonicNowMs() + 99999,
+    };
+    for (const [name, schema] of [
+      ["v3.json", "ae-test.pending-recovery/v3"],
+      ["bogus.json", "not-a-schema"],
+      ["v1.json", "ae-test.pending-recovery/v1"],
+    ] as const) {
+      // claimId matches the filename so only the schema is invalid.
+      writeFileSync(
+        join(dir, name),
+        JSON.stringify({ ...base, schema, claimId: name.slice(0, -5) }),
+        "utf-8",
+      );
+      expect(pendingRecoveryReason("route-n")).toContain("corrupt");
+      rmSync(join(dir, name));
+    }
+  });
+
+  it("refuses a claim record whose claimId does not match its filename", () => {
+    const dir = join(markerDir, "route-o");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "filename-claim.json"),
+      JSON.stringify({
+        schema: "ae-test.pending-recovery/v2",
+        routeId: "route-o",
+        testId: "t",
+        pid: 1,
+        outputDir: "/tmp/x",
+        callerDeadlineMs: 0,
+        stopDeadlineMs: 0,
+        recoveryDeadlineMs: monotonicNowMs() + 99999,
+        claimId: "different-claim",
+      }),
+      "utf-8",
+    );
+    expect(pendingRecoveryReason("route-o")).toContain("corrupt");
+  });
+
+  it("refuses a v2 claim record placed at the legacy path", () => {
+    writeFileSync(
+      join(markerDir, "route-p.json"),
+      JSON.stringify({
+        schema: "ae-test.pending-recovery/v2",
+        routeId: "route-p",
+        testId: "t",
+        pid: 1,
+        outputDir: "/tmp/x",
+        callerDeadlineMs: 0,
+        stopDeadlineMs: 0,
+        recoveryDeadlineMs: monotonicNowMs() + 99999,
+        claimId: "abc",
+      }),
+      "utf-8",
+    );
+    expect(pendingRecoveryReason("route-p")).toContain("corrupt");
   });
 });
