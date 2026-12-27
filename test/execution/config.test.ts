@@ -684,4 +684,152 @@ describe("CLI deferred recovery", () => {
     );
     expect(await third.done, third.stderr()).toBe(0);
   });
+
+  it("meets the original 1000/1200/2000 budget: normal passes, unresolved returns pending inside the deadline, micro-budget starts nothing", async () => {
+    // Issue #189 audit: the distributed CLI at the ORIGINAL budgets, with
+    // the parent recording spawn start, the child's echoed absolute
+    // deadline, the moment the parent finished reading the typed result,
+    // and the recovery/quarantine completion separately. Spawn-inclusive
+    // total is reported but never substituted for the run deadline.
+    const project = join(dir, "project-tight");
+    const pendingDir = join(dir, "pending-tight");
+    mkdirSync(pendingDir, { recursive: true });
+    mkdirSync(project, { recursive: true });
+    const okSpec = join(project, "ok.spec.mjs");
+    writeFileSync(
+      okSpec,
+      `import { test, expect } from ${JSON.stringify(DIST_URL)};\n` +
+        `test("ok", async ({ ae }) => { await ae.version(); });\n`,
+      "utf-8",
+    );
+    const hangSpec = join(project, "hang.spec.mjs");
+    writeFileSync(
+      hangSpec,
+      `import { test } from ${JSON.stringify(DIST_URL)};\n` +
+        `test("hangs", async () => { await new Promise(() => {}); });\n`,
+      "utf-8",
+    );
+    const BUDGET = ["--deadline-caller", "1000", "--deadline-stop", "1200", "--deadline-recovery", "2000"];
+
+    type Receipt = {
+      spawnAtMs: number;
+      callerDeadlineMs?: number | undefined;
+      receiptAtMs: number;
+      spawnToReceiptMs: number;
+      withinCaller: boolean;
+      exitCode: number | null;
+      status?: string | undefined;
+      failure?: string | undefined;
+      launched?: boolean | undefined;
+      recovery?:
+        | { outcome?: string; returnedAtMs?: number | null; finishedAtMs?: number }
+        | undefined;
+    };
+
+    async function cliReceipt(
+      spec: string,
+      tag: string,
+      extra: readonly string[] = BUDGET,
+    ): Promise<Receipt> {
+      const resultsDir = join(dir, `tight-${tag}`);
+      const spawnAtMs = monotonicNowMs();
+      const child = cliAsync(
+        [spec, "--fake-host", "--results-dir", resultsDir, ...extra],
+        project,
+        pendingDir,
+      );
+      const report = await awaitFinalReport(resultsDir, 20_000);
+      const receiptAtMs = monotonicNowMs();
+      const callerDeadlineMs = report.deadline?.callerDeadlineMs;
+      const recordPath = findRecoveryJson(resultsDir);
+      const record =
+        recordPath === undefined
+          ? undefined
+          : (JSON.parse(readFileSync(recordPath, "utf-8")) as Receipt["recovery"]);
+      const first = JSON.parse(
+        readFileSync(join(resultsDir, "report.json"), "utf-8"),
+      ) as {
+        results: Array<{
+          status?: string;
+          failure?: { name?: string };
+          session?: { launched?: boolean };
+        }>;
+      };
+      return {
+        spawnAtMs,
+        ...(callerDeadlineMs === undefined ? {} : { callerDeadlineMs }),
+        receiptAtMs,
+        spawnToReceiptMs: Math.round(receiptAtMs - spawnAtMs),
+        withinCaller:
+          callerDeadlineMs !== undefined && receiptAtMs <= callerDeadlineMs,
+        exitCode: await child.done,
+        status: first.results[0]?.status,
+        failure: first.results[0]?.failure?.name,
+        launched: first.results[0]?.session?.launched,
+        ...(record === undefined ? {} : { recovery: record }),
+      };
+    }
+
+    // Normal control: the whole launch/body/teardown/report cycle fits the
+    // 750ms execution window the proportional headroom leaves.
+    const normal = await cliReceipt(okSpec, "normal");
+    expect(normal.exitCode, "normal CLI failed").toBe(0);
+    expect(normal.status).toBe("passed");
+    expect(normal.withinCaller).toBe(true);
+
+    // Unresolved work: typed pending result is receivable inside the caller
+    // deadline; the tracker then drains the body only until the stop
+    // deadline, tears the session down, and records a terminal outcome at
+    // the recovery deadline — a distinct instant, not conflated with
+    // receipt. A body that never settles is recorded honestly
+    // (body-still-running) and the route is released once teardown
+    // reconciles ownership: `recovered`, not `quarantined` — quarantine is
+    // reserved for a launch still unresolved at the recovery deadline.
+    const pending = await cliReceipt(hangSpec, "pending");
+    expect(pending.exitCode).toBe(1);
+    expect(pending.failure).toBe("RunDeadlineError");
+    expect(pending.withinCaller).toBe(true);
+    // The tracker outlives the report: wait for the terminal outcome.
+    const pendingDirResults = join(dir, "tight-pending");
+    const until = Date.now() + 10_000;
+    let record:
+      | {
+          outcome?: string;
+          returnedAtMs?: number | null;
+          finishedAtMs?: number;
+          events?: Array<{ kind?: string }>;
+        }
+      | undefined;
+    for (;;) {
+      const found = findRecoveryJson(pendingDirResults);
+      if (found !== undefined) {
+        record = JSON.parse(readFileSync(found, "utf-8")) as typeof record;
+        if (record?.outcome !== undefined) break;
+      }
+      if (Date.now() >= until) throw new Error("recovery.json outcome missing");
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+    }
+    expect(record?.outcome).toBe("recovered");
+    expect(record?.events?.some((event) => event.kind === "body-still-running")).toBe(true);
+    expect(record?.returnedAtMs).not.toBeNull();
+    expect(record?.returnedAtMs as number).toBeLessThanOrEqual(
+      pending.callerDeadlineMs ?? 0,
+    );
+    // Recovery completed at its own deadline — after the caller deadline
+    // and after receipt; the record keeps them separate.
+    expect(record?.finishedAtMs as number).toBeGreaterThan(
+      record?.returnedAtMs as number,
+    );
+
+    // Effectively expired budget: by the time the run starts its window is
+    // already gone — typed failure and zero launches are the judgment here
+    // (a 1ms caller deadline cannot be "received within" by any
+    // implementation; the audit asks for the zero-start distinction).
+    const expired = await cliReceipt(okSpec, "expired", [
+      "--deadline-caller", "1", "--deadline-stop", "2", "--deadline-recovery", "3",
+    ]);
+    expect(expired.exitCode).toBe(1);
+    expect(expired.failure).toBe("RunDeadlineError");
+    expect(expired.launched).not.toBe(true);
+  });
 });

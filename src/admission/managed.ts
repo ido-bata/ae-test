@@ -116,7 +116,11 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
   try {
     const result = await Promise.race([suite, interrupted]);
     left();
-    const reportSha256 = createHash("sha256").update(`${JSON.stringify(result, null, 2)}\n`).digest("hex");
+    // `returnedAtMs` is receipt metadata stamped on the returned summary
+    // after the staged report was written — it is not part of the report
+    // document, so the integrity check hashes the reportable fields only.
+    const { returnedAtMs: _returnedAtMs, ...reportable } = result;
+    const reportSha256 = createHash("sha256").update(`${JSON.stringify(reportable, null, 2)}\n`).digest("hex");
     const pending = `${result.reportPath}.pending`;
     if (createHash("sha256").update(readFileSync(pending)).digest("hex") !== reportSha256) {
       throw new Error("Staged report mismatch");
