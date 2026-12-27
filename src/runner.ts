@@ -13,6 +13,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { monotonicNowMs } from "./recovery/clock.js";
+import {
+  trackDeferredRecovery,
+  type DeferredRecoveryWork,
+} from "./recovery/deferred.js";
+
 import type { AfterEffects, HostTransport } from "@ido-bata/ae-a8n";
 
 import { expect, expectFrame } from "./expectations/expect.js";
@@ -84,9 +90,7 @@ export type RunDeadline = {
 };
 
 /** Current value on the same monotonic clock `RunDeadline` uses. */
-export function monotonicNowMs(): number {
-  return Number(process.hrtime.bigint()) / 1e6;
-}
+export { monotonicNowMs } from "./recovery/clock.js";
 
 /**
  * Where snapshot baselines live by default: a directory meant to be committed,
@@ -253,18 +257,6 @@ class RunDeadlineError extends Error {
     this.name = "RunDeadlineError";
     this.stage = stage;
     this.deadline = deadline;
-  }
-}
-
-/** The launch was still in flight when the recovery deadline expired. */
-class LaunchUnresolvedError extends RunDeadlineError {
-  constructor() {
-    super(
-      "launch",
-      "recovery",
-      "session launch did not settle within the recovery deadline; ownership is unverified",
-    );
-    this.name = "LaunchUnresolvedError";
   }
 }
 
@@ -817,10 +809,16 @@ async function runOne(
   let snapshots: SnapshotStore | undefined;
   let launched = false;
   let launchAttempted = false;
-  let launchUnresolved = false;
   let failureError: unknown;
   let bodyStarted = false;
   let bodySettled = true;
+  // Work the caller deadline cut short of settlement (issue #189). The
+  // promises are handed to `trackDeferredRecovery`, which finishes them
+  // under the same generation bounded by the run's recovery deadline.
+  let deferredLaunch: Promise<AfterEffects> | undefined;
+  let bodyPromise: Promise<unknown> | undefined;
+  let deferredTeardown: Promise<CleanupOutcome | undefined> | undefined;
+  let deferredRecoveryPending = false;
 
   try {
     // An abort that landed between the scheduler's check and here must not
@@ -835,7 +833,9 @@ async function runOne(
       throw new RunDeadlineError("launch", "caller");
     }
     launchAttempted = true;
-    session = await launchSession(fixture, options.signal, options.deadline);
+    session = await launchSession(fixture, options.signal, options.deadline, (launching) => {
+      deferredLaunch = launching;
+    });
     launched = true;
     options.onLaunchSettled?.();
     // The baseline directory is environment-scoped, and the environment is
@@ -966,13 +966,17 @@ async function runOne(
           throw error;
         },
       );
+    bodyPromise = body;
     await withBudget(body, budgetMs, declaration.title, options.signal, options.deadline);
   } catch (error) {
     failureError = error;
-    launchUnresolved = error instanceof LaunchUnresolvedError;
-    if (launchUnresolved) {
-      fixture.markLaunchUnresolved();
-    }
+    // The caller deadline stops the wait, not the work: whatever is still in
+    // flight is handed to the deferred-recovery tracker in the finally, so
+    // this result can return inside the caller's own deadline (issue #189).
+    const callerCut =
+      error instanceof RunDeadlineError &&
+      options.deadline !== undefined &&
+      (deferredLaunch !== undefined || bodyStarted);
     // A failed launch is still a settled launch attempt: the recovery a
     // previous `continue` verdict committed has now been measured, win or
     // lose. Idempotent — a launch that already succeeded settled earlier.
@@ -993,10 +997,13 @@ async function runOne(
     };
     // A body that outlived its budget keeps running — it cannot be
     // cancelled — so give it a bounded moment to settle before teardown
-    // races its last operations, and record it when it does not.
+    // races its last operations, and record it when it does not. A caller
+    // deadline gets no drain here: the tracker owns that wait so the result
+    // still returns inside the caller's deadline.
     if (
       bodyStarted &&
       !bodySettled &&
+      !callerCut &&
       (error instanceof TestTimeoutError ||
         error instanceof RunInterruptedError ||
         error instanceof RunDeadlineError)
@@ -1008,14 +1015,23 @@ async function runOne(
           : Math.min(
               configuredDrainMs,
               Math.max(0, Math.floor(options.deadline.stopDeadlineMs - monotonicNowMs())),
+              Math.max(0, Math.floor(options.deadline.callerDeadlineMs - monotonicNowMs())),
             );
       const deadline = Date.now() + stopRemainingMs;
-      while (!bodySettled && Date.now() < deadline) {
+      while (
+        !bodySettled &&
+        Date.now() < deadline &&
+        (options.deadline === undefined ||
+          monotonicNowMs() < options.deadline.callerDeadlineMs)
+      ) {
         await delay(Math.min(50, Math.max(deadline - Date.now(), 1)));
       }
       if (!bodySettled) {
         failure = { ...failure, bodyStillRunning: true };
       }
+    }
+    if (callerCut && bodyStarted && !bodySettled && failure !== undefined) {
+      failure = { ...failure, bodyStillRunning: true };
     }
   } finally {
     // Every exit path ends the test's context — a settled body, a timed-out
@@ -1054,7 +1070,35 @@ async function runOne(
       collectionError =
         error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     }
-    cleanup = await boundedTeardown(fixture, options, launchUnresolved);
+    const teardownResult = await boundedTeardown(fixture, options);
+    if (isDeferredTeardown(teardownResult)) {
+      deferredTeardown = teardownResult.teardown;
+    } else {
+      cleanup = teardownResult;
+    }
+    // Whatever the caller deadline left in flight — an unresolved launch, an
+    // unsettled body, a teardown still running — keeps moving under this
+    // run's generation, bounded by the recovery deadline, while the typed
+    // result returns now (issue #189).
+    if (
+      options.deadline !== undefined &&
+      (deferredLaunch !== undefined ||
+        deferredTeardown !== undefined ||
+        (failureError instanceof RunDeadlineError && bodyStarted && !bodySettled))
+    ) {
+      const work: DeferredRecoveryWork = {
+        testId: declaration.id,
+        outputDir,
+        fixture,
+        deadline: options.deadline,
+        launch: deferredLaunch,
+        body: bodyStarted && !bodySettled ? bodyPromise : undefined,
+        teardown: deferredTeardown,
+        returnedAtMs: monotonicNowMs(),
+      };
+      void trackDeferredRecovery(work);
+      deferredRecoveryPending = true;
+    }
   }
 
   // A body that passed does not make the test pass if the session could not
@@ -1064,6 +1108,29 @@ async function runOne(
     failure = {
       name: "CleanupError",
       message: `the test body passed, but teardown failed: ${cleanup.name}: ${cleanup.message}`,
+      lastOperations:
+        observedSession === undefined
+          ? []
+          : observedSession.traceEvents.slice(-5).map((event) => `${event.op} (${event.status})`),
+      phase: "cleanup",
+    };
+  }
+  // Same rule when the caller deadline cut the teardown wait short: the
+  // close is still running under the deferred tracker, so this result cannot
+  // claim a verified quit. `recovery.json` carries the final outcome
+  // (issue #189).
+  if (status === "passed" && deferredTeardown !== undefined) {
+    status = "failed";
+    cleanup = {
+      status: "failed",
+      name: "TeardownDeferredError",
+      message:
+        "session teardown was still running at the caller deadline; recovery continued in the background",
+    };
+    failure = {
+      name: "CleanupError",
+      message:
+        "the test body passed, but teardown had not finished by the caller deadline (see recovery.json)",
       lastOperations:
         observedSession === undefined
           ? []
@@ -1094,11 +1161,23 @@ async function runOne(
       launchAttempted,
       launched,
       observedSession,
-      unresolvedLaunch: launchUnresolved,
     });
     if (recovery !== undefined) {
       failure = { ...failure, recovery };
     }
+  }
+  // A result that returned inside the caller deadline while work was still
+  // in flight cannot claim a settled recovery: mark it pending and let the
+  // deferred tracker's `recovery.json` carry the final outcome (issue #189).
+  if (deferredRecoveryPending && failure !== undefined) {
+    const delivery =
+      deferredLaunch !== undefined || (bodyStarted && !bodySettled)
+        ? "unknown"
+        : "confirmed";
+    failure = {
+      ...failure,
+      recovery: { delivery, state: "unrecovered", reentry: "blocked", pending: true },
+    };
   }
 
   return {
@@ -1135,6 +1214,7 @@ async function launchSession(
   fixture: TestFixture,
   signal: AbortSignal | undefined,
   deadline: RunDeadline | undefined,
+  deferRecovery?: (launching: Promise<AfterEffects>) => void,
 ): Promise<AfterEffects> {
   if (deadline !== undefined && monotonicNowMs() >= deadline.callerDeadlineMs) {
     throw new RunDeadlineError("launch", "caller");
@@ -1175,14 +1255,24 @@ async function launchSession(
       await launching;
       throw error;
     }
-    // The caller stopped waiting, but the launch may still settle inside the
-    // recovery budget. Wait for that settlement so a delayed session is owned
-    // by the fixture and reaches teardown; a launch that fails meanwhile
-    // reports its own error, and one still pending at the recovery deadline
-    // is reported as unresolved rather than silently dropped.
+    if (deferRecovery !== undefined) {
+      // The caller stopped waiting at its own deadline; the run generation
+      // keeps ownership and finishes settlement + teardown in the
+      // background, bounded by the recovery deadline (issue #189). The
+      // launch is never re-sent and the returned result stays unrecovered.
+      deferRecovery(launching);
+      throw error;
+    }
+    // Without a recovery tracker the only safe wait is settlement inside
+    // the recovery budget: dropping the launch here would orphan whatever
+    // it starts.
     const recoveryRemainingMs = deadline.recoveryDeadlineMs - monotonicNowMs();
     if (recoveryRemainingMs <= 0) {
-      throw new LaunchUnresolvedError();
+      throw new RunDeadlineError(
+        "launch",
+        "recovery",
+        "session launch did not settle within the recovery deadline; ownership is unverified",
+      );
     }
     const settled = launching.then(
       (value) => ({ state: "resolved" as const, value }),
@@ -1201,7 +1291,11 @@ async function launchSession(
         throw outcome.error;
       }
       if (outcome.state === "pending") {
-        throw new LaunchUnresolvedError();
+        throw new RunDeadlineError(
+          "launch",
+          "recovery",
+          "session launch did not settle within the recovery deadline; ownership is unverified",
+        );
       }
       throw error;
     } finally {
@@ -1283,16 +1377,33 @@ function withBudget<T>(
 }
 
 /**
+ * A teardown whose wait the caller deadline cut short. The close itself is
+ * already running on the fixture; the deferred-recovery tracker awaits this
+ * exact promise — teardown is never restarted (issue #189).
+ */
+type DeferredTeardown = {
+  readonly deferred: true;
+  readonly teardown: Promise<CleanupOutcome | undefined>;
+};
+
+function isDeferredTeardown(
+  value: CleanupOutcome | undefined | DeferredTeardown,
+): value is DeferredTeardown {
+  return typeof value === "object" && value !== null && "deferred" in value;
+}
+
+/**
  * Closes the session within a budget. A close that never answers is
  * reported as a failed cleanup — the run must not stall forever waiting
  * for it, and the report must not claim a quit that was not observed.
- * The underlying close is left running; it may still succeed later.
+ * The underlying close is left running; it may still succeed later. When
+ * the caller's own deadline expires first, the wait is handed to the
+ * deferred-recovery tracker instead of being awaited here (issue #189).
  */
 async function boundedTeardown(
   fixture: TestFixture,
   options: OneTestOptions,
-  unresolvedLaunch = false,
-): Promise<CleanupOutcome | undefined> {
+): Promise<CleanupOutcome | undefined | DeferredTeardown> {
   const absoluteDeadline = [
     options.cleanupDeadline,
     options.deadline?.recoveryDeadlineMs,
@@ -1312,13 +1423,6 @@ async function boundedTeardown(
     name: "TeardownTimeoutError",
     message: "Recovery deadline exceeded",
   } as const;
-  if (unresolvedLaunch) {
-    return {
-      status: "failed",
-      name: "LaunchUnresolvedError",
-      message: "session launch did not settle within the recovery deadline; ownership is unverified",
-    };
-  }
   const teardownMs = Math.min(
     Math.floor(remaining()),
     options.teardownTimeoutMs ??
@@ -1330,8 +1434,14 @@ async function boundedTeardown(
   if (teardownMs <= 0 && absoluteDeadline !== undefined) {
     return exhausted;
   }
+  // teardown() snapshots the fixture's session synchronously, so this read
+  // predicts whether the close has real work: with no session it resolves
+  // `undefined` within microtasks and there is nothing to defer.
+  const hadSession = fixture.launchedSession() !== undefined;
   const teardown = fixture.teardown();
   let timer: NodeJS.Timeout | undefined;
+  let callerTimer: NodeJS.Timeout | undefined;
+  const callerDeadlineMs = options.deadline?.callerDeadlineMs;
   const expired = new Promise<CleanupOutcome>((resolvePromise) => {
     timer = setTimeout(
       () =>
@@ -1343,12 +1453,37 @@ async function boundedTeardown(
       teardownMs,
     );
   });
+  // The caller's own deadline is a third bound, tighter than the recovery
+  // one: when it expires the wait moves to the deferred tracker while this
+  // same close keeps running (issue #189).
+  const callerExpired =
+    callerDeadlineMs === undefined || !hadSession
+      ? undefined
+      : new Promise<DeferredTeardown>((resolvePromise) => {
+          const left = callerDeadlineMs - monotonicNowMs();
+          if (left <= 0) {
+            resolvePromise({ deferred: true, teardown });
+            return;
+          }
+          callerTimer = setTimeout(
+            () => resolvePromise({ deferred: true, teardown }),
+            left,
+          );
+        });
   try {
-    const result = await Promise.race([teardown, expired]);
+    const result = await Promise.race(
+      callerExpired === undefined ? [teardown, expired] : [teardown, expired, callerExpired],
+    );
+    if (isDeferredTeardown(result)) {
+      return result;
+    }
     return remaining() <= 0 ? exhausted : result;
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
+    }
+    if (callerTimer !== undefined) {
+      clearTimeout(callerTimer);
     }
     // teardown() resolves to an outcome and never rejects, but if the
     // race already lost, keep a handler attached so a late rejection can
@@ -1364,7 +1499,6 @@ function describeRecovery(
     readonly launchAttempted: boolean;
     readonly launched: boolean;
     readonly observedSession: AfterEffects | undefined;
-    readonly unresolvedLaunch: boolean;
   },
 ): FailureRecovery | undefined {
   if (!(error instanceof RunDeadlineError || error instanceof RunInterruptedError)) {
@@ -1374,8 +1508,7 @@ function describeRecovery(
   if (phase === "launch" && !facts.launchAttempted) {
     return { delivery: "not-sent", state: "not-required", reentry: "blocked" };
   }
-  const unrecovered =
-    facts.unresolvedLaunch || facts.cleanup?.status === "failed";
+  const unrecovered = facts.cleanup?.status === "failed";
   const delivery =
     phase === "body"
       ? "unknown"

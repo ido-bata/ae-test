@@ -70,6 +70,12 @@ export type FailureRecovery = {
   readonly delivery: "not-sent" | "unknown" | "confirmed";
   readonly state: "recovered" | "unrecovered" | "not-required";
   readonly reentry: "blocked" | "permitted";
+  /**
+   * `true` when recovery is still running under the run's deferred tracker
+   * after this result was returned (issue #189): `state` is the value at
+   * return time, and the final outcome lands in the test's `recovery.json`.
+   */
+  readonly pending?: boolean;
 };
 
 export type Artifact = {
