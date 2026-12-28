@@ -21,8 +21,12 @@ import {
   ROUTE_RUNNER_REAL_HOST,
 } from "./admission/route-gate.js";
 import {
+  acquireRouteClaim,
   EXTERNAL_ADMISSION,
-  pendingRecoveryReason,
+  releaseActivePendingRecovery,
+  releasePendingRecovery,
+  settlePendingRecovery as settleClaimOutcome,
+  type PendingRecoveryClaimId,
 } from "./recovery/pending.js";
 import {
   FAKE_TRANSPORT_KIND,
@@ -134,20 +138,34 @@ export type FixtureOptions = {
    */
   readonly routeGate?: RouteGate;
   /**
-   * Cross-run pending-recovery exclusion (issues #189/#192). By default
-   * `session()` refuses while any deferred-recovery claim on the route is
-   * unreconciled — fail-closed when the marker store is unreachable or
-   * cannot accept a future claim. Passing `EXTERNAL_ADMISSION` delegates
-   * that exclusion to an external mechanism that actually assumed
-   * admission responsibility (the managed fake's verified grant); the
-   * symbol cannot be minted by a normal run, so self-declaration cannot
-   * bypass the check.
+   * Cross-run route-ownership exclusion (issues #189/#192). Every
+   * `session()` acquires a claim on the route BEFORE launch and holds it
+   * until the run's need for recovery is determined — released on clean
+   * reconciliation, kept through deferred recovery, never erased by
+   * failure. The managed fake's verified grant is the only delegation,
+   * carried through `runSuite`'s internal channel; it is not a public
+   * run option, so a normal run cannot declare its way past the claim.
+   * Read via an internal cast — `FixtureOptions` stays the public shape.
    */
+  readonly pendingRecoveryDelegation?: never;
+};
+
+/**
+ * @internal The delegation capability `runSuite` threads to the fixture
+ * after the managed fake's grant is verified. Not exported from the
+ * package entrypoint and not part of `FixtureOptions` — the public shape
+ * keeps the field `never`, so only the runner's internal channel can set
+ * it (issue #192).
+ */
+export type DelegatedFixtureOptions = Omit<
+  FixtureOptions,
+  "pendingRecoveryDelegation"
+> & {
   readonly pendingRecoveryDelegation?: typeof EXTERNAL_ADMISSION;
 };
 
 export class TestFixture {
-  readonly #options: FixtureOptions;
+  readonly #options: DelegatedFixtureOptions;
   readonly #info: TestInfo;
   #session: AfterEffects | undefined;
   readonly #attachments: Artifact[] = [];
@@ -164,8 +182,9 @@ export class TestFixture {
   #revoked = false;
   readonly #routeGate: RouteGate;
   readonly #routeId: string;
+  #pendingClaim: PendingRecoveryClaimId | undefined;
 
-  constructor(info: TestInfo, options: FixtureOptions) {
+  constructor(info: TestInfo, options: DelegatedFixtureOptions) {
     this.#info = info;
     this.#options = options;
     this.#routeGate = options.routeGate ?? RouteGate.bundled();
@@ -232,37 +251,60 @@ export class TestFixture {
       // unlisted route — including any transport kind this runner does not
       // recognize — is refused here, distinct from a test failure.
       this.#routeGate.admit(this.#routeId);
-      // A deferred recovery from an earlier run still owns this route
-      // until it records an outcome — unreconciled means zero launches,
-      // in this process or any other (issue #189). Only a caller holding
-      // the EXTERNAL_ADMISSION capability — minted after an external
-      // admission actually completed — skips the marker check; everyone
-      // else fails closed when the store cannot be read or written
-      // (issue #192).
-      if (this.#options.pendingRecoveryDelegation !== EXTERNAL_ADMISSION) {
-        const pending = pendingRecoveryReason(this.#routeId);
-        if (pending !== undefined) {
-          throw new RouteAdmissionError(this.#routeId, pending);
+      // Cross-run ownership is claimed BEFORE launch and held until the
+      // run's need for recovery is determined: released on clean
+      // reconciliation, kept through deferred recovery, never erased by
+      // failure or abnormal exit (issue #192). Only a caller holding the
+      // EXTERNAL_ADMISSION capability — minted after an external
+      // admission actually completed and carried through runSuite's
+      // internal channel — skips the claim; everyone else fails closed
+      // when the store cannot accept or verify ownership.
+      if (
+        this.#options.pendingRecoveryDelegation !== EXTERNAL_ADMISSION &&
+        this.#pendingClaim === undefined
+      ) {
+        const acquired = acquireRouteClaim({
+          routeId: this.#routeId,
+          testId: this.#info.id,
+          pid: process.pid,
+          outputDir: this.#info.outputDir,
+        });
+        if ("reason" in acquired) {
+          throw new RouteAdmissionError(this.#routeId, acquired.reason);
         }
+        this.#pendingClaim = acquired.claim;
       }
-      const session = await AfterEffects.launch({
-        sessionRoot: this.#info.outputDir,
-        ...(this.#options.transport === undefined
-          ? {}
-          : { transport: this.#options.transport }),
-        ...(this.#options.hostScript === undefined
-          ? {}
-          : { hostScript: this.#options.hostScript }),
-        ...(this.#options.installDir === undefined
-          ? {}
-          : { installDir: this.#options.installDir }),
-        ...(this.#options.hostEnv === undefined
-          ? {}
-          : { hostEnv: this.#options.hostEnv }),
-        ...(this.#options.timeoutMs === undefined
-          ? {}
-          : { timeoutMs: this.#options.timeoutMs }),
-      });
+      // A launch that rejects established no session: there is nothing
+      // to recover, so this generation's claim is released and the next
+      // launch re-proves ownership itself — the same recovery contract
+      // the runner's circuit breaker already relies on (issue #150).
+      // A launch that RESOLVES and then fails (foreign-host refusal,
+      // teardown failure) keeps the hold: an AE may exist that nobody
+      // has reconciled (issue #192).
+      let session: AfterEffects;
+      try {
+        session = await AfterEffects.launch({
+          sessionRoot: this.#info.outputDir,
+          ...(this.#options.transport === undefined
+            ? {}
+            : { transport: this.#options.transport }),
+          ...(this.#options.hostScript === undefined
+            ? {}
+            : { hostScript: this.#options.hostScript }),
+          ...(this.#options.installDir === undefined
+            ? {}
+            : { installDir: this.#options.installDir }),
+          ...(this.#options.hostEnv === undefined
+            ? {}
+            : { hostEnv: this.#options.hostEnv }),
+          ...(this.#options.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: this.#options.timeoutMs }),
+        });
+      } catch (error) {
+        this.releasePendingRecovery();
+        throw error;
+      }
       const ownership = session.ownership();
       if (ownership.kind !== "owned") {
         // close() only quits a host the session owns, so on "unknown" the AE
@@ -283,6 +325,39 @@ export class TestFixture {
       this.#session = session;
     }
     return this.#session;
+  }
+
+  /**
+   * The route-ownership claim this fixture holds, if `session()` acquired
+   * one. The runner reads it to hand the claim to deferred recovery, or
+   * to release it once the run's need for recovery is determined.
+   */
+  get pendingRecoveryClaim(): PendingRecoveryClaimId | undefined {
+    return this.#pendingClaim;
+  }
+
+  /**
+   * Releases THIS fixture's claim — called only when the run verified
+   * nothing remains to recover. Never touches another generation's
+   * marker; failure to remove leaves the hold in place (fail-closed).
+   */
+  releasePendingRecovery(): void {
+    releasePendingRecovery(this.#pendingClaim);
+    this.#pendingClaim = undefined;
+  }
+
+  /**
+   * Records this generation's terminal claim outcome without releasing
+   * the route — `unreconciled`/`quarantined` keep the marker refusing
+   * admission until an operator verifies closure and removes it. Used
+   * when the run ends with the recovery need determined but unmet
+   * (issue #192).
+   */
+  settlePendingRecovery(
+    outcome: "unreconciled" | "quarantined",
+  ): void {
+    settleClaimOutcome(this.#pendingClaim, outcome);
+    this.#pendingClaim = undefined;
   }
 
   /**
@@ -340,6 +415,14 @@ export class TestFixture {
           message: `After Effects was not quit: ${result.reason ?? "no reason given"}`,
         };
       }
+      // Verified closure is the run's recovery need determined absent:
+      // release this generation's claim whether the caller is the
+      // runner or a direct fixture user — but only while the claim is
+      // still an active-run hold. A claim already handed to deferred
+      // recovery belongs to the tracker's terminal decision (issue
+      // #192).
+      releaseActivePendingRecovery(this.#pendingClaim);
+      this.#pendingClaim = undefined;
       return { status: "ok", quit: true };
     } catch (error) {
       residual = "unknown";

@@ -1,32 +1,40 @@
 /**
- * Cross-run pending-recovery markers (issues #189, #192).
+ * Cross-run route-ownership claims (issues #189, #192).
  *
- * A deferred recovery keeps owning a route's session after `run()` has
- * returned. Until its outcome is recorded, another run — in this process or
- * a separate CLI invocation — must not launch on the same route: the
- * previous generation's ownership is unreconciled, and "zero starts until
- * reconciled" is the only safe answer.
+ * A run must not launch on a route another generation still owns — whether
+ * that owner is mid-test, mid-recovery, crashed, or unverifiable. Ownership
+ * is therefore claimed BEFORE launch, inside `fixture.session()`, and held
+ * until the run's need for recovery is determined: released when the test
+ * reconciles cleanly, kept (with an outcome) when deferred recovery
+ * finishes, and never erased by failure, abnormal exit, or a later write
+ * error. A claim that survives its owner is exactly the hold the next run
+ * must refuse on.
  *
- * Each recovery generation claims its own marker file under
- * `<markerDir>/<routeId>/<claimId>.json`, so two generations recovering the
- * same route never overwrite each other: a `recovered` settle removes only
- * its own claim, and admission stays refused while ANY claim on the route
- * is in flight, unreconciled, or unreadable. The pre-#192 layout stored one
- * file per route; that legacy path is still read so a stale marker keeps
- * refusing admission.
+ * Each claim is its own file under `<markerDir>/<routeId>/<claimId>.json`,
+ * so concurrent generations never overwrite each other. Acquisition is
+ * check-then-write on the shared store: the claimant writes its own file
+ * first, then scans every other entry — any held or unverifiable claim
+ * makes the newcomer withdraw and refuse. Two simultaneous claimants can
+ * therefore never both proceed: the later scanner always sees the earlier
+ * file, and a mutual scan makes both withdraw (fail-closed).
  *
- * Deadlines are absolute values on the same monotonic clock
- * (`process.hrtime.bigint()`) every ae-test process shares, so a marker
- * written by one process is decidable by another. The store fails closed:
- * an unreadable directory, marker, or record refuses admission rather than
- * silently permitting a launch. An operator reconciles by verifying closure
- * and deleting the route's marker directory (or the legacy file); the
- * refusal message names it.
+ * Every present claim file holds the route — there is no "recovered"
+ * record shape, because a recovered settle deletes its file. A file that
+ * claims `outcome: "recovered"`, misses required ownership fields, carries
+ * an unknown schema, or names a different route is forged or corrupt and
+ * refuses admission rather than granting it. The pre-#192 single-file
+ * layout (`<routeId>.json`, schema v1) is still honoured the same way.
+ *
+ * Deadlines on a claim are absolute `process.hrtime` monotonic values —
+ * the clock every ae-test process shares — so they stay comparable across
+ * processes. `AE_TEST_PENDING_DIR` overrides the store directory for
+ * fixture/test isolation only; it is honoured under vitest alone, so a
+ * normal run cannot split a target's exclusion by pointing the store
+ * elsewhere (issue #192).
  */
 
 import { randomBytes } from "node:crypto";
 import {
-  existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -42,27 +50,37 @@ import { monotonicNowMs } from "./clock.js";
 const DEFAULT_MARKER_DIR = join(tmpdir(), "ae-test-deferred-recovery");
 
 /**
- * Marker directory. `AE_TEST_PENDING_DIR` overrides it so tests (and
- * operators isolating a run) can keep markers out of the shared default —
- * a spawned CLI inherits the variable, so parent and child still agree.
+ * Marker directory. `AE_TEST_PENDING_DIR` exists for fixture isolation —
+ * parallel test files share routes, so each needs its own store. It is
+ * honoured only under vitest (`VITEST` env), which spawned CLIs inherit;
+ * a production run always uses the shared default, so the env cannot be
+ * used to give one target two exclusions (issue #192).
  */
 function markerDir(): string {
-  return process.env.AE_TEST_PENDING_DIR ?? DEFAULT_MARKER_DIR;
+  return process.env.VITEST && process.env.AE_TEST_PENDING_DIR !== undefined
+    ? process.env.AE_TEST_PENDING_DIR
+    : DEFAULT_MARKER_DIR;
 }
 
+/**
+ * Ownership fields every claim carries. The deadline fields are written
+ * when the run has them (deferred recovery always does); an active-run
+ * claim on a deadline-free run simply omits them — admission does not
+ * depend on them either way.
+ */
 export type PendingRecoveryClaim = {
   readonly routeId: string;
   readonly testId: string;
   readonly pid: number;
   readonly outputDir: string;
-  readonly callerDeadlineMs: number;
-  readonly stopDeadlineMs: number;
-  readonly recoveryDeadlineMs: number;
+  readonly callerDeadlineMs?: number;
+  readonly stopDeadlineMs?: number;
+  readonly recoveryDeadlineMs?: number;
 };
 
 /**
- * Identity of one claimed marker generation. `settlePendingRecovery`
- * releases only this claim — a different generation's marker on the same
+ * Identity of one claimed marker generation. Release and settle operate
+ * on this handle only — a different generation's marker on the same
  * route is never touched (issue #192).
  */
 export type PendingRecoveryClaimId = {
@@ -70,10 +88,13 @@ export type PendingRecoveryClaimId = {
   readonly claimId: string;
 };
 
+type MarkerPhase = "run" | "recovery";
+
 type MarkerRecord = PendingRecoveryClaim & {
   readonly schema: "ae-test.pending-recovery/v1" | "ae-test.pending-recovery/v2";
   readonly claimId?: string;
-  outcome?: "recovered" | "unrecovered" | "quarantined";
+  readonly phase?: MarkerPhase;
+  outcome?: "recovered" | "unreconciled" | "quarantined";
   finishedAtMs?: number;
 };
 
@@ -106,38 +127,15 @@ function newClaimId(): string {
 }
 
 /**
- * Capability token for delegating pending-recovery admission to an
+ * Capability token for delegating route-ownership admission to an
  * external mechanism (issue #192). Only code that actually completed an
- * external admission — today the managed fake's verified grant — may hold
- * it; a normal `run()` or direct fixture cannot mint the symbol, so
- * self-declaration cannot bypass the marker check.
+ * external admission — the managed fake's verified grant — receives it,
+ * through `runSuite`'s internal channel; it is not a public run option,
+ * so a normal run or fixture cannot declare its way past the claim check.
  */
 export const EXTERNAL_ADMISSION: unique symbol = Symbol(
   "ae-test.external-admission",
 );
-
-/**
- * Registers one recovery generation as owning `routeId`. Called when the
- * tracker starts; best-effort — a marker that cannot be written must not
- * break the recovery it describes, so a failed claim returns undefined
- * (the tracker records `pending-marker-unavailable`, and the per-run
- * route gate still enforces quarantine inside the run).
- */
-export function claimPendingRecovery(
-  claim: PendingRecoveryClaim,
-): PendingRecoveryClaimId | undefined {
-  const claimId = newClaimId();
-  try {
-    writeMarkerFile(join(routeDir(claim.routeId), `${claimId}.json`), {
-      schema: "ae-test.pending-recovery/v2",
-      ...claim,
-      claimId,
-    });
-    return { routeId: claim.routeId, claimId };
-  } catch {
-    return undefined;
-  }
-}
 
 function readMarkerRecord(path: string): MarkerRecord | undefined {
   try {
@@ -152,10 +150,13 @@ function readMarkerRecord(path: string): MarkerRecord | undefined {
 }
 
 /**
- * The only record shape valid inside a route's claim directory: schema v2,
- * this route, and a claimId equal to the marker's own filename. Anything
- * else — unknown schema, missing/mismatched claimId, foreign route — is
- * corrupt or forged and must refuse admission (issue #192).
+ * The only record shape valid inside a route's claim directory: schema
+ * v2, this route, a claimId equal to the marker's own filename, the
+ * ownership fields every claim must carry, a known phase, and an outcome
+ * that can actually exist — `recovered` is never written (that settle
+ * deletes the file), so a record claiming it is forged. Anything else —
+ * unknown schema, missing/mismatched claimId, foreign route, absent
+ * ownership fields — is corrupt and must refuse admission (issue #192).
  */
 function validClaimRecord(
   record: MarkerRecord | undefined,
@@ -166,7 +167,19 @@ function validClaimRecord(
     record !== undefined &&
     record.schema === "ae-test.pending-recovery/v2" &&
     record.routeId === routeId &&
-    record.claimId === claimId
+    record.claimId === claimId &&
+    typeof record.pid === "number" &&
+    Number.isFinite(record.pid) &&
+    typeof record.testId === "string" &&
+    record.testId.length > 0 &&
+    typeof record.outputDir === "string" &&
+    record.outputDir.length > 0 &&
+    (record.phase === undefined ||
+      record.phase === "run" ||
+      record.phase === "recovery") &&
+    (record.outcome === undefined ||
+      record.outcome === "unreconciled" ||
+      record.outcome === "quarantined")
   );
 }
 
@@ -178,50 +191,287 @@ function validLegacyRecord(
   return (
     record !== undefined &&
     record.schema === "ae-test.pending-recovery/v1" &&
-    record.routeId === routeId
+    record.routeId === routeId &&
+    record.outcome !== "recovered"
+  );
+}
+
+function describeHeldRecord(record: MarkerRecord, path: string): string {
+  const outcome =
+    record.outcome === undefined ? "in-flight" : `outcome=${record.outcome}`;
+  const phase = record.phase ?? "recovery";
+  return (
+    `route has unreconciled ownership ` +
+    `(test=${record.testId}, pid=${record.pid}, phase=${phase}, ${outcome}); ` +
+    `verify closure and remove ${path} before re-admission`
+  );
+}
+
+function corruptReason(path: string, routeId: string): string {
+  return (
+    `route "${routeId}": deferred-recovery marker is unreadable, ` +
+    `corrupt, forged, or foreign (${path}); verify closure and remove ` +
+    `it before re-admission`
+  );
+}
+
+function storeReason(routeId: string): string {
+  return (
+    `deferred-recovery marker store for route "${routeId}" is unreachable ` +
+    `or unwritable; shared ownership cannot be proven — verify closure ` +
+    `and restore the store before re-admission`
   );
 }
 
 /**
- * Proves the marker store can accept a future claim ON THIS ROUTE: the
- * route's claim directory can be created and a probe file written and
- * removed inside it — the same path `claimPendingRecovery` uses.
- * Admission requires this: a store that reads but cannot write would
- * leave a deferred recovery with no cross-process hold, so the run is
- * refused before launch rather than after (issue #192). The probe name
- * carries no `.json` suffix, so the claim scanner never sees it.
+ * Scans the route's claim directory (and the legacy file) for any hold
+ * other than `excludeClaimId`. Every present entry holds the route:
+ * a valid claim describes its owner, anything else is corrupt. Returns
+ * the refusal reason, or undefined when the route is free.
  */
-function storeWritableReason(routeId: string): string | undefined {
+function scanRouteClaims(
+  routeId: string,
+  excludeClaimId: string | undefined,
+): string | undefined {
+  const dir = routeDir(routeId);
+  // readdirSync, not existsSync: a missing directory is ENOENT (no
+  // claims), while EACCES/ENOTDIR/permission denials must refuse —
+  // existsSync reports those as "absent" and would fail open.
+  let entries: string[];
   try {
-    const dir = routeDir(routeId);
-    mkdirSync(dir, { recursive: true });
-    const probe = join(
-      dir,
-      `.probe-${process.pid.toString(36)}-${randomBytes(4).toString("hex")}`,
-    );
-    writeFileSync(probe, "", "utf-8");
-    rmSync(probe, { force: true });
-    return undefined;
-  } catch {
+    entries = readdirSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      entries = [];
+    } else {
+      return storeReason(routeId);
+    }
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) {
+      continue;
+    }
+    const claimId = name.slice(0, -".json".length);
+    if (claimId === excludeClaimId) {
+      continue;
+    }
+    const path = join(dir, name);
+    const record = readMarkerRecord(path);
+    if (!validClaimRecord(record, routeId, claimId)) {
+      return corruptReason(path, routeId);
+    }
+    return describeHeldRecord(record, path);
+  }
+  // Legacy single-file layout (pre-#192): still honoured so a stale
+  // marker keeps holding the route. Only the v1 shape is valid here —
+  // anything else, including a forged `recovered` outcome, refuses.
+  const legacy = legacyMarkerPath(routeId);
+  let legacyRaw: string | undefined;
+  try {
+    legacyRaw = readFileSync(legacy, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return storeReason(routeId);
+    }
+  }
+  if (legacyRaw !== undefined) {
+    let record: MarkerRecord | undefined;
+    try {
+      const parsed = JSON.parse(legacyRaw) as MarkerRecord;
+      record = typeof parsed === "object" && parsed !== null ? parsed : undefined;
+    } catch {
+      record = undefined;
+    }
+    if (!validLegacyRecord(record, routeId)) {
+      return corruptReason(legacy, routeId);
+    }
     return (
-      `deferred-recovery marker store is not writable for route ` +
-      `"${routeId}"; a deferred recovery could not establish ` +
-      `cross-process exclusion — verify closure and restore the store ` +
-      `before re-admission`
+      `route "${routeId}": legacy deferred-recovery marker is present ` +
+      `(${legacy}); verify closure and remove it before re-admission`
     );
+  }
+  return undefined;
+}
+
+export type AcquireClaimResult =
+  | { readonly claim: PendingRecoveryClaimId }
+  | { readonly reason: string };
+
+/**
+ * Claims ownership of `routeId` BEFORE launch. The claimant writes its
+ * own marker first, then scans for competing holds — a newcomer that
+ * finds one withdraws its own file and refuses, so two simultaneous
+ * acquisitions can never both succeed. Any store failure refuses:
+ * admission without a writable claim would leave the run unable to hold
+ * exclusion through recovery (issue #192).
+ */
+export function acquireRouteClaim(
+  input: PendingRecoveryClaim,
+): AcquireClaimResult {
+  const routeId = input.routeId;
+  // Cheap pre-scan: refuse early without writing when a hold is already
+  // visible. The post-write scan below is what actually closes the race.
+  const pre = scanRouteClaims(routeId, undefined);
+  if (pre !== undefined) {
+    return { reason: `route "${routeId}": ${pre}` };
+  }
+  const claimId = newClaimId();
+  const claim: PendingRecoveryClaimId = { routeId, claimId };
+  try {
+    writeMarkerFile(claimFilePath(claim), {
+      schema: "ae-test.pending-recovery/v2",
+      phase: "run",
+      ...input,
+      claimId,
+    });
+  } catch {
+    return { reason: storeReason(routeId) };
+  }
+  const post = scanRouteClaims(routeId, claimId);
+  if (post !== undefined) {
+    releasePendingRecovery(claim);
+    return { reason: `route "${routeId}": ${post}` };
+  }
+  return { claim };
+}
+
+/**
+ * The refusal reason for launching on `routeId`, or undefined when no
+ * claim holds it — diagnostic surface used by tests; admission goes
+ * through `acquireRouteClaim`, which additionally proves the store can
+ * accept the claim it is about to write.
+ */
+export function pendingRecoveryReason(routeId: string): string | undefined {
+  try {
+    return scanRouteClaims(routeId, undefined);
+  } catch {
+    return storeReason(routeId);
   }
 }
 
 /**
- * Records the recovery's terminal outcome for THIS claim only. `recovered`
- * releases the route for this generation (ownership proven); anything
- * else leaves the claim refusing admission. A settle whose file no longer
- * matches its claim id — replaced, removed, or never written — changes
- * nothing: generation mismatches never release another claim.
+ * Hands an active-run claim to deferred recovery: rewrites the same
+ * claim file as `phase: "recovery"` with the run's deadlines, preserving
+ * claimId so settle still releases exactly this generation. Best-effort
+ * — a marker that cannot be rewritten must not break the recovery it
+ * describes; the hold itself is already on disk.
+ */
+export function markClaimRecovery(
+  claim: PendingRecoveryClaimId | undefined,
+  deadlines: {
+    readonly callerDeadlineMs: number;
+    readonly stopDeadlineMs: number;
+    readonly recoveryDeadlineMs: number;
+  },
+): void {
+  if (claim === undefined) {
+    return;
+  }
+  try {
+    const path = claimFilePath(claim);
+    const record = readMarkerRecord(path);
+    if (record?.claimId !== claim.claimId || record.schema !== "ae-test.pending-recovery/v2") {
+      return;
+    }
+    writeMarkerFile(path, {
+      ...record,
+      phase: "recovery",
+      callerDeadlineMs: deadlines.callerDeadlineMs,
+      stopDeadlineMs: deadlines.stopDeadlineMs,
+      recoveryDeadlineMs: deadlines.recoveryDeadlineMs,
+    });
+  } catch {
+    // Marker bookkeeping never fails the recovery it describes.
+  }
+}
+
+/**
+ * Releases THIS claim — the run reconciled with nothing left to recover.
+ * Only the file bearing this claimId is removed; anything else on the
+ * route is untouched.
+ */
+export function releasePendingRecovery(
+  claim: PendingRecoveryClaimId | undefined,
+): void {
+  if (claim === undefined) {
+    return;
+  }
+  try {
+    const path = claimFilePath(claim);
+    const record = readMarkerRecord(path);
+    if (record?.claimId !== claim.claimId) {
+      return;
+    }
+    rmSync(path, { force: true });
+  } catch {
+    // Marker bookkeeping never fails the run it describes.
+  }
+}
+
+/**
+ * Releases THIS claim only while it is still an active-run hold —
+ * `phase: "run"` with no recorded outcome. Once deferred recovery owns
+ * the claim (`phase: "recovery"`) or a terminal outcome is written, the
+ * tracker alone decides its fate: a late teardown that verifies closure
+ * must not silently free a route the tracker already quarantined
+ * (issue #192).
+ */
+export function releaseActivePendingRecovery(
+  claim: PendingRecoveryClaimId | undefined,
+): void {
+  if (claim === undefined) {
+    return;
+  }
+  try {
+    const path = claimFilePath(claim);
+    const record = readMarkerRecord(path);
+    if (
+      record?.claimId !== claim.claimId ||
+      record.phase !== "run" ||
+      record.outcome !== undefined
+    ) {
+      return;
+    }
+    rmSync(path, { force: true });
+  } catch {
+    // Marker bookkeeping never fails the run it describes.
+  }
+}
+
+/**
+ * Fallback claim for a recovery that owns a route without a pre-launch
+ * claim — today only the managed fake's delegated path, whose grant is
+ * the admission and whose marker store may be unwritable. Best-effort:
+ * a failed claim returns undefined and the tracker records
+ * `pending-marker-unavailable`.
+ */
+export function claimPendingRecovery(
+  claim: PendingRecoveryClaim,
+): PendingRecoveryClaimId | undefined {
+  const claimId = newClaimId();
+  try {
+    writeMarkerFile(join(routeDir(claim.routeId), `${claimId}.json`), {
+      schema: "ae-test.pending-recovery/v2",
+      phase: "recovery",
+      ...claim,
+      claimId,
+    });
+    return { routeId: claim.routeId, claimId };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Records the recovery's terminal outcome for THIS claim only.
+ * `recovered` releases the route for this generation (ownership proven);
+ * anything else leaves the claim refusing admission. A settle whose file
+ * no longer matches its claim id — replaced, removed, or never written —
+ * changes nothing: generation mismatches never release another claim.
  */
 export function settlePendingRecovery(
   claim: PendingRecoveryClaimId | undefined,
-  outcome: "recovered" | "unrecovered" | "quarantined",
+  outcome: "recovered" | "unreconciled" | "quarantined",
 ): void {
   if (claim === undefined) {
     return;
@@ -243,108 +493,5 @@ export function settlePendingRecovery(
     });
   } catch {
     // Marker bookkeeping never fails the recovery it describes.
-  }
-}
-
-function describeRecord(record: MarkerRecord, path: string): string | undefined {
-  if (record.outcome === "recovered") {
-    return undefined;
-  }
-  if (record.outcome !== undefined) {
-    return (
-      `route has an unreconciled deferred recovery ` +
-      `(outcome=${record.outcome}, test=${record.testId}, finishedAtMs=${record.finishedAtMs}); ` +
-      `verify closure and remove ${path} before re-admission`
-    );
-  }
-  if (monotonicNowMs() < record.recoveryDeadlineMs) {
-    return (
-      `route is held by a deferred recovery still in flight ` +
-      `(test=${record.testId}, pid=${record.pid}, recoveryDeadlineMs=${record.recoveryDeadlineMs}); ` +
-      `reentry is refused until it records an outcome`
-    );
-  }
-  return (
-    `route has a deferred recovery that passed its recovery ` +
-    `deadline without an outcome (test=${record.testId}, pid=${record.pid}); ` +
-    `verify closure and remove ${path} before re-admission`
-  );
-}
-
-function storeReason(routeId: string): string {
-  return (
-    `deferred-recovery marker store for route "${routeId}" is unreachable ` +
-    `or unreadable; shared exclusion cannot be proven — verify closure ` +
-    `and restore the store before re-admission`
-  );
-}
-
-/**
- * The refusal reason for launching on `routeId`, or undefined when no
- * unreconciled deferred recovery holds it. Fail-closed: an unreachable
- * marker store, an unreadable marker, or a record that does not match its
- * route all refuse admission. Any single blocking claim is enough — one
- * generation's `recovered` never releases another's.
- */
-export function pendingRecoveryReason(routeId: string): string | undefined {
-  try {
-    const dir = routeDir(routeId);
-    // readdirSync, not existsSync: a missing directory is ENOENT (no
-    // claims), while EACCES/ENOTDIR/permission denials must refuse —
-    // existsSync reports those as "absent" and would fail open.
-    let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        entries = [];
-      } else {
-        return storeReason(routeId);
-      }
-    }
-    for (const name of entries) {
-      if (!name.endsWith(".json")) {
-        continue;
-      }
-      const path = join(dir, name);
-      const record = readMarkerRecord(path);
-      const claimId = name.slice(0, -".json".length);
-      if (!validClaimRecord(record, routeId, claimId)) {
-        return (
-          `route "${routeId}": deferred-recovery marker is unreadable, ` +
-          `corrupt, or foreign (${path}); verify closure and remove it ` +
-          `before re-admission`
-        );
-      }
-      const reason = describeRecord(record, path);
-      if (reason !== undefined) {
-        return `route "${routeId}": ${reason}`;
-      }
-    }
-    // Legacy single-file layout (pre-#192): still honoured so a stale
-    // marker keeps refusing admission. Only the v1 shape is valid here —
-    // a v2 claim record at this path is corrupt.
-    const legacy = legacyMarkerPath(routeId);
-    if (existsSync(legacy)) {
-      const record = readMarkerRecord(legacy);
-      if (!validLegacyRecord(record, routeId)) {
-        return (
-          `route "${routeId}": deferred-recovery marker is unreadable, ` +
-          `corrupt, or foreign (${legacy}); verify closure and remove it ` +
-          `before re-admission`
-        );
-      }
-      const reason = describeRecord(record, legacy);
-      if (reason !== undefined) {
-        return `route "${routeId}": ${reason}`;
-      }
-    }
-    // No unreconciled claim — but admission also requires that a future
-    // deferred recovery CAN write its claim. A store that reads yet
-    // cannot write would leave the next recovery without cross-process
-    // exclusion, so refuse before launch (issue #192).
-    return storeWritableReason(routeId);
-  } catch {
-    return storeReason(routeId);
   }
 }

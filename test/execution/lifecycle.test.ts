@@ -771,7 +771,7 @@ test("hangs", async () => { await globalThis.__gate3; });
     expect(blockedTransport.launches).toBe(0);
     expect(blocked.results[0]?.failure?.name).toBe("RouteAdmissionError");
     expect(blocked.results[0]?.failure?.admission?.reason).toMatch(
-      /deferred recovery/,
+      /unreconciled ownership/,
     );
 
     // The launch settles inside recovery; once the outcome is `recovered`
@@ -817,7 +817,7 @@ test("hangs", async () => { await globalThis.__gate3; });
     );
     expect(nextTransport.launches).toBe(0);
     expect(next.results[0]?.failure?.admission?.reason).toMatch(
-      /unreconciled deferred recovery/,
+      /unreconciled ownership/,
     );
   });
 
@@ -870,33 +870,25 @@ test("hangs", async () => { await globalThis.__gate3; });
     );
     expect(nextTransport.launches).toBe(0);
     expect(next.results[0]?.failure?.admission?.reason).toMatch(
-      /unreconciled deferred recovery/,
+      /unreconciled ownership/,
     );
   });
 
-  it("keeps the route refused until every concurrent recovery generation reconciles", async () => {
-    // Two runs admitted before either tracker claims defer recovery on the
-    // same route at the same time (issue #192). Each generation owns its
-    // own marker: the first `recovered` settle must not release the route
-    // while the second generation is still unreconciled.
-    const fileA = writeSpec(
-      "gen-a.spec.ts",
-      `test("first", async ({ ae }) => { await ae.version(); });`,
-    );
-    const fileB = writeSpec(
-      "gen-b.spec.ts",
+  it("holds the route from acquisition through recovery and refuses every interloper", async () => {
+    // Ownership is claimed BEFORE launch and held until the run's need for
+    // recovery is determined (issue #192): a second run is refused while
+    // the first is merely in flight — exclusion does not wait for recovery
+    // to start — and stays refused until the claim is released.
+    const file = writeSpec(
+      "owner.spec.ts",
       `test("first", async ({ ae }) => { await ae.version(); });`,
     );
     const transportA = new GatedLaunchTransport();
-    const transportB = new GatedLaunchTransport();
-    const dirA = mkdtempSync(join(tmpdir(), "ae-test-gen-a-"));
-    const dirB = mkdtempSync(join(tmpdir(), "ae-test-gen-b-"));
-    extraDirs.push(dirA, dirB);
+    const dirA = mkdtempSync(join(tmpdir(), "ae-test-owner-a-"));
+    extraDirs.push(dirA);
     const deadlineA = deadlineIn(2_000, 2_400, 10_000);
-    const deadlineB = deadlineIn(2_000, 2_400, 10_000);
-
     const runA = run(
-      options(fileA, {
+      options(file, {
         transport: transportA,
         resultsDir: dirA,
         deadline: deadlineA,
@@ -909,77 +901,61 @@ test("hangs", async () => { await globalThis.__gate3; });
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
     }
     expect(transportA.launches).toBe(1);
-    // B is admitted while A's recovery has not yet claimed the route.
-    const runB = run(
-      options(fileB, {
-        transport: transportB,
-        resultsDir: dirB,
-        deadline: deadlineB,
-        teardownTimeoutMs: 200,
-        drainTimeoutMs: 50,
-        timeoutMs: 30_000,
-      }),
-    );
-    for (let i = 0; i < 500 && transportB.launches === 0; i += 1) {
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
-    }
-    expect(transportB.launches).toBe(1);
 
-    const [summaryA, summaryB] = await Promise.all([runA, runB]);
+    const refuseRun = async (tag: string) => {
+      const dir = mkdtempSync(join(tmpdir(), `ae-test-owner-${tag}-`));
+      extraDirs.push(dir);
+      const transport = new CountingLaunchTransport();
+      const summary = await run(options(file, { transport, resultsDir: dir }));
+      expect(transport.launches).toBe(0);
+      expect(summary.results[0]?.failure?.name).toBe("RouteAdmissionError");
+      expect(summary.results[0]?.failure?.admission?.reason).toMatch(
+        /unreconciled ownership/,
+      );
+    };
+
+    // Refused while A is still running — the claim predates any recovery.
+    await refuseRun("active");
+
+    // A's caller deadline passes: the typed pending result returns while
+    // the tracker carries the same claim through recovery.
+    const summaryA = await runA;
     expect(summaryA.results[0]?.failure?.recovery?.pending).toBe(true);
-    expect(summaryB.results[0]?.failure?.recovery?.pending).toBe(true);
+    await refuseRun("recovering");
+
+    // The launch settles inside recovery; `recovered` deletes this
+    // generation's claim and only then does the route admit a new run.
+    transportA.release();
+    const recordDeadline = Date.now() + 10_000;
+    let record: RecoveryRecord | undefined;
+    for (;;) {
+      const files = recoveryFiles(dirA);
+      if (files.length > 0) {
+        const candidate = JSON.parse(
+          readFileSync(files[0] as string, "utf-8"),
+        ) as RecoveryRecord;
+        if (candidate.outcome !== undefined) {
+          record = candidate;
+          break;
+        }
+      }
+      if (Date.now() >= recordDeadline) {
+        throw new Error("recovery.json was not written");
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+    }
+    expect(record.outcome).toBe("recovered");
 
     const markerDir = join(pendingDir, "runner-fake-host");
-    const markerCount = (): number =>
+    expect(
       existsSync(markerDir)
         ? readdirSync(markerDir).filter((name) => name.endsWith(".json"))
-            .length
-        : 0;
-    for (let i = 0; i < 500 && markerCount() < 2; i += 1) {
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
-    }
-    expect(markerCount()).toBe(2);
+        : [],
+    ).toHaveLength(0);
 
-    // Both generations in flight: a third run on the route is refused.
-    const blockedDir = mkdtempSync(join(tmpdir(), "ae-test-gen-blocked-"));
-    extraDirs.push(blockedDir);
-    const blockedTransport = new CountingLaunchTransport();
-    const blocked = await run(
-      options(fileA, { transport: blockedTransport, resultsDir: blockedDir }),
-    );
-    expect(blockedTransport.launches).toBe(0);
-    expect(blocked.results[0]?.failure?.name).toBe("RouteAdmissionError");
-
-    // A recovers first; B is still unreconciled, so the route stays
-    // refused — the settle order cannot reopen admission early (#192).
-    transportA.release();
-    for (let i = 0; i < 500 && markerCount() !== 1; i += 1) {
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
-    }
-    expect(markerCount()).toBe(1);
-    const stillBlockedDir = mkdtempSync(join(tmpdir(), "ae-test-gen-blocked2-"));
-    extraDirs.push(stillBlockedDir);
-    const stillBlockedTransport = new CountingLaunchTransport();
-    const stillBlocked = await run(
-      options(fileA, {
-        transport: stillBlockedTransport,
-        resultsDir: stillBlockedDir,
-      }),
-    );
-    expect(stillBlockedTransport.launches).toBe(0);
-    expect(stillBlocked.results[0]?.failure?.name).toBe("RouteAdmissionError");
-
-    // B recovers last; only now is the route released.
-    transportB.release();
-    for (let i = 0; i < 500 && markerCount() !== 0; i += 1) {
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
-    }
-    expect(markerCount()).toBe(0);
-    const admittedDir = mkdtempSync(join(tmpdir(), "ae-test-gen-admitted-"));
+    const admittedDir = mkdtempSync(join(tmpdir(), "ae-test-owner-admitted-"));
     extraDirs.push(admittedDir);
-    const admitted = await run(
-      options(fileA, { resultsDir: admittedDir }),
-    );
+    const admitted = await run(options(file, { resultsDir: admittedDir }));
     expect(admitted.results[0]?.status).toBe("passed");
   });
 
@@ -1001,15 +977,16 @@ test("hangs", async () => { await globalThis.__gate3; });
     const record = await awaitRecoveryRecord(8_000);
     expect(record.outcome).toBe("quarantined");
 
-    // A self-declared delegation value is not the capability: only the
-    // symbol minted after a verified external admission skips the check.
+    // There is no public delegation argument at all: `run()` cannot
+    // declare its way past the claim, and even an injected unknown option
+    // changes nothing — the held claim still refuses (issue #192).
     const forgedDir = mkdtempSync(join(tmpdir(), "ae-test-forged-"));
     extraDirs.push(forgedDir);
     const forgedTransport = new CountingLaunchTransport();
     const forged = await run({
       ...options(file, { transport: forgedTransport, resultsDir: forgedDir }),
-      pendingRecoveryDelegation: Symbol("forged") as never,
-    });
+      pendingRecoveryDelegation: Symbol("forged"),
+    } as RunOptions);
     expect(forgedTransport.launches).toBe(0);
     expect(forged.results[0]?.failure?.name).toBe("RouteAdmissionError");
   });
@@ -1028,7 +1005,7 @@ test("hangs", async () => { await globalThis.__gate3; });
       expect(transport.launches).toBe(0);
       expect(summary.results[0]?.failure?.name).toBe("RouteAdmissionError");
       expect(summary.results[0]?.failure?.admission?.reason).toMatch(
-        /not writable/,
+        /unwritable/,
       );
     } finally {
       chmodSync(pendingDir, 0o755);

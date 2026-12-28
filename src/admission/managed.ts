@@ -79,10 +79,10 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
     // and verified above — single-use, parent-supervised, deadline-bound —
     // not the tmpdir marker store, which `node --permission` makes
     // unreadable. EXTERNAL_ADMISSION is minted here, after that verification
-    // actually completed, so only this admitted path may delegate; a normal
-    // run cannot produce the symbol (issue #192). Pending-recovery markers
-    // are still claimed for other runs to see.
-    pendingRecoveryDelegation: EXTERNAL_ADMISSION,
+    // actually completed, and reaches the fixture only through runSuite's
+    // internal channel — it is not a public run option, so a normal run
+    // cannot declare its way past route-ownership claims (issue #192).
+    // Pending-recovery markers are still claimed for other runs to see.
     deadline: {
       callerDeadlineMs: started + tMs,
       stopDeadlineMs: started + tMs,
@@ -115,7 +115,7 @@ export async function runManaged(options: RunOptions, execute: typeof runSuite) 
       }
       left();
     },
-  }, started + dMs);
+  }, started + dMs, { pendingRecoveryDelegation: EXTERNAL_ADMISSION });
   try {
     const result = await Promise.race([suite, interrupted]);
     left();

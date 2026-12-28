@@ -1,8 +1,30 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { expect, it, vi } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { handleWorkerProbe, run, runSyntheticProbe, TestFixture, type SyntheticProbeRequest } from "../../dist/index.js";
+
+// A failed or stalled teardown leaves this test's route claim
+// unreconciled on purpose (issue #192); each test gets its own marker
+// store so that hold cannot refuse the next test's admission.
+let savedPendingDir: string | undefined;
+let pendingDir = "";
+
+beforeEach(() => {
+  pendingDir = mkdtempSync(join(tmpdir(), "ae-test-pending-"));
+  savedPendingDir = process.env.AE_TEST_PENDING_DIR;
+  process.env.AE_TEST_PENDING_DIR = pendingDir;
+});
+
+afterEach(() => {
+  if (savedPendingDir === undefined) {
+    delete process.env.AE_TEST_PENDING_DIR;
+  } else {
+    process.env.AE_TEST_PENDING_DIR = savedPendingDir;
+  }
+  rmSync(pendingDir, { recursive: true, force: true });
+});
 
 it("rejects a managed job without a target owner before importing any spec", async () => {
   const resultsDir = resolve(".tmp", "runs", randomUUID());

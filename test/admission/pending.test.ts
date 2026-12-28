@@ -1,11 +1,12 @@
 /**
- * Pending-recovery marker store (issues #189/#192).
+ * Route-ownership claim store (issues #189/#192).
  *
- * The store is the cross-process half of "zero launches until the previous
- * generation's recovery is reconciled". These tests pin the per-generation
- * contract: concurrent claims on one route never release each other, settle
- * order cannot matter, and every unreadable or unreachable state fails
- * closed.
+ * The store is the cross-process half of "a route is owned from acquisition
+ * to the determined end of recovery". These tests pin the contract:
+ * acquisition happens before launch and refuses on any held or
+ * unverifiable claim, release and settle touch only their own generation,
+ * a claim that survives its owner keeps refusing, and every unreadable,
+ * forged, or unreachable state fails closed.
  */
 
 import {
@@ -18,12 +19,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { monotonicNowMs } from "../../src/recovery/clock.js";
 import {
+  acquireRouteClaim,
   claimPendingRecovery,
+  markClaimRecovery,
   pendingRecoveryReason,
+  releaseActivePendingRecovery,
+  releasePendingRecovery,
   settlePendingRecovery,
   type PendingRecoveryClaim,
 } from "../../src/recovery/pending.js";
@@ -38,6 +43,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (savedDir === undefined) {
     delete process.env.AE_TEST_PENDING_DIR;
   } else {
@@ -46,91 +52,245 @@ afterEach(() => {
   rmSync(markerDir, { recursive: true, force: true });
 });
 
-function claim(routeId: string, overrides: Partial<PendingRecoveryClaim> = {}) {
-  return claimPendingRecovery({
+function claimInput(routeId: string, overrides: Partial<PendingRecoveryClaim> = {}) {
+  return {
     routeId,
     testId: `test-${routeId}`,
     pid: process.pid,
     outputDir: join(markerDir, "out"),
+    ...overrides,
+  } satisfies PendingRecoveryClaim;
+}
+
+/** A held claim written directly — the fallback path deferred recovery uses. */
+function claim(routeId: string, overrides: Partial<PendingRecoveryClaim> = {}) {
+  return claimPendingRecovery({
+    ...claimInput(routeId, overrides),
     callerDeadlineMs: monotonicNowMs() + 1000,
     stopDeadlineMs: monotonicNowMs() + 2000,
     recoveryDeadlineMs: monotonicNowMs() + 5000,
-    ...overrides,
   });
 }
 
+function acquire(routeId: string) {
+  return acquireRouteClaim(claimInput(routeId));
+}
+
+describe("acquisition before launch", () => {
+  it("acquires, holds, and releases a route for one generation", () => {
+    const first = acquire("route-a");
+    expect("claim" in first).toBe(true);
+    if (!("claim" in first)) {
+      return;
+    }
+    // While held — mid-run, before any recovery even starts — the route
+    // refuses every other acquirer.
+    expect(pendingRecoveryReason("route-a")).toBeDefined();
+    const second = acquire("route-a");
+    expect("reason" in second).toBe(true);
+
+    releasePendingRecovery(first.claim);
+    expect(pendingRecoveryReason("route-a")).toBeUndefined();
+    const third = acquire("route-a");
+    expect("claim" in third).toBe(true);
+    if ("claim" in third) {
+      releasePendingRecovery(third.claim);
+    }
+  });
+
+  it("releases an active-run claim but never a recovery-owned or settled one", () => {
+    // Verified teardown releases the claim only while it is still the
+    // run's own hold: once deferred recovery owns it (phase recovery)
+    // or a terminal outcome is written, the tracker's decision stands —
+    // a late close must not free a quarantined route (issue #192).
+    const deadlines = {
+      callerDeadlineMs: monotonicNowMs() + 1000,
+      stopDeadlineMs: monotonicNowMs() + 2000,
+      recoveryDeadlineMs: monotonicNowMs() + 5000,
+    };
+
+    const active = acquire("route-active");
+    if (!("claim" in active)) {
+      throw new Error("acquire failed");
+    }
+    releaseActivePendingRecovery(active.claim);
+    expect(pendingRecoveryReason("route-active")).toBeUndefined();
+
+    const recovering = acquire("route-recovering");
+    if (!("claim" in recovering)) {
+      throw new Error("acquire failed");
+    }
+    markClaimRecovery(recovering.claim, deadlines);
+    releaseActivePendingRecovery(recovering.claim);
+    expect(pendingRecoveryReason("route-recovering")).toBeDefined();
+    settlePendingRecovery(recovering.claim, "recovered");
+    expect(pendingRecoveryReason("route-recovering")).toBeUndefined();
+
+    const settled = acquire("route-settled");
+    if (!("claim" in settled)) {
+      throw new Error("acquire failed");
+    }
+    settlePendingRecovery(settled.claim, "unreconciled");
+    releaseActivePendingRecovery(settled.claim);
+    expect(pendingRecoveryReason("route-settled")).toBeDefined();
+    releasePendingRecovery(settled.claim);
+    expect(pendingRecoveryReason("route-settled")).toBeUndefined();
+  });
+
+  it("lets exactly one of two simultaneous acquisitions proceed", () => {
+    const results = [acquire("route-b"), acquire("route-b")];
+    const winners = results.filter((r) => "claim" in r);
+    const losers = results.filter((r) => "reason" in r);
+    // Mutual scans can make both withdraw — fail-closed either way, never
+    // two holders.
+    expect(winners.length + losers.length).toBe(2);
+    expect(winners.length).toBeLessThanOrEqual(1);
+    for (const winner of winners) {
+      if ("claim" in winner) {
+        releasePendingRecovery(winner.claim);
+      }
+    }
+  });
+
+  it("refuses on a held claim even when its owner recorded recovered elsewhere", () => {
+    // The audit's forged record: a leftover file claiming `recovered` is
+    // not a release — recovered settles delete their file, so a present
+    // file with that outcome is forged and must refuse.
+    const dir = join(markerDir, "route-forge");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "bogus.json"),
+      JSON.stringify({
+        schema: "ae-test.pending-recovery/v2",
+        routeId: "route-forge",
+        claimId: "bogus",
+        outcome: "recovered",
+      }),
+      "utf-8",
+    );
+    const result = acquire("route-forge");
+    expect("reason" in result).toBe(true);
+    if ("reason" in result) {
+      expect(result.reason).toContain("corrupt");
+    }
+  });
+
+  it("refuses a claim record missing ownership fields", () => {
+    const dir = join(markerDir, "route-fields");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "thin.json"),
+      JSON.stringify({
+        schema: "ae-test.pending-recovery/v2",
+        routeId: "route-fields",
+        claimId: "thin",
+        pid: process.pid,
+      }),
+      "utf-8",
+    );
+    expect("reason" in acquire("route-fields")).toBe(true);
+  });
+
+  it("ignores AE_TEST_PENDING_DIR outside a test run", () => {
+    // The env override exists for fixture isolation only; a real run must
+    // not be able to split one target's exclusion across two stores. With
+    // VITEST falsy the claim lands in the shared default store even when
+    // the override points elsewhere.
+    vi.stubEnv("VITEST", "");
+    const elsewhere = mkdtempSync(join(tmpdir(), "ae-test-pending-other-"));
+    process.env.AE_TEST_PENDING_DIR = elsewhere;
+    const defaultRouteDir = join(tmpdir(), "ae-test-deferred-recovery", "route-scope");
+    try {
+      const result = acquire("route-scope");
+      expect("claim" in result).toBe(true);
+      if (!("claim" in result)) {
+        return;
+      }
+      expect(existsSync(defaultRouteDir)).toBe(true);
+      expect(existsSync(join(elsewhere, "route-scope"))).toBe(false);
+      releasePendingRecovery(result.claim);
+      rmSync(defaultRouteDir, { recursive: true, force: true });
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("per-generation claims", () => {
   it("keeps refusing while any claim on the route is unreconciled", () => {
-    const a = claim("route-a");
-    const b = claim("route-a");
+    const a = claim("route-c");
+    const b = claim("route-c");
     expect(a).toBeDefined();
     expect(b).toBeDefined();
     expect(a?.claimId).not.toBe(b?.claimId);
-    expect(pendingRecoveryReason("route-a")).toBeDefined();
+    expect(pendingRecoveryReason("route-c")).toBeDefined();
 
     settlePendingRecovery(a, "recovered");
     // Generation A recovered; generation B still holds the route.
-    expect(pendingRecoveryReason("route-a")).toBeDefined();
+    expect(pendingRecoveryReason("route-c")).toBeDefined();
 
     settlePendingRecovery(b, "recovered");
-    expect(pendingRecoveryReason("route-a")).toBeUndefined();
+    expect(pendingRecoveryReason("route-c")).toBeUndefined();
   });
 
   it("is immune to settle order reversal", () => {
-    const a = claim("route-b");
-    const b = claim("route-b");
+    const a = claim("route-d");
+    const b = claim("route-d");
 
     settlePendingRecovery(b, "recovered");
-    expect(pendingRecoveryReason("route-b")).toBeDefined();
+    expect(pendingRecoveryReason("route-d")).toBeDefined();
 
     settlePendingRecovery(a, "recovered");
-    expect(pendingRecoveryReason("route-b")).toBeUndefined();
+    expect(pendingRecoveryReason("route-d")).toBeUndefined();
   });
 
   it("keeps refusing after an unreconciled outcome even when another claim recovers", () => {
-    const a = claim("route-c");
-    const b = claim("route-c");
+    const a = claim("route-e");
+    const b = claim("route-e");
 
     settlePendingRecovery(a, "quarantined");
     settlePendingRecovery(b, "recovered");
-    const reason = pendingRecoveryReason("route-c");
+    const reason = pendingRecoveryReason("route-e");
     expect(reason).toContain("unreconciled");
     expect(reason).toContain("quarantined");
   });
 
   it("never lets a mismatched claim id release another generation", () => {
-    const a = claim("route-d");
-    settlePendingRecovery({ routeId: "route-d", claimId: "not-a-real-claim" }, "recovered");
-    expect(pendingRecoveryReason("route-d")).toBeDefined();
+    const a = claim("route-f");
+    settlePendingRecovery({ routeId: "route-f", claimId: "not-a-real-claim" }, "recovered");
+    expect(pendingRecoveryReason("route-f")).toBeDefined();
     settlePendingRecovery(a, "recovered");
-    expect(pendingRecoveryReason("route-d")).toBeUndefined();
+    expect(pendingRecoveryReason("route-f")).toBeUndefined();
   });
 
   it("does not touch unrelated routes", () => {
-    const a = claim("route-e");
-    expect(pendingRecoveryReason("route-f")).toBeUndefined();
+    const a = claim("route-g");
+    expect(pendingRecoveryReason("route-h")).toBeUndefined();
     settlePendingRecovery(a, "recovered");
-    expect(pendingRecoveryReason("route-e")).toBeUndefined();
+    expect(pendingRecoveryReason("route-g")).toBeUndefined();
   });
 });
 
 describe("fail-closed admission", () => {
-  it("refuses a claim whose recovery deadline passed without an outcome", () => {
-    claim("route-g", { recoveryDeadlineMs: monotonicNowMs() - 1 });
-    const reason = pendingRecoveryReason("route-g");
-    expect(reason).toContain("passed its recovery deadline");
+  it("refuses a held claim whose owner never recorded an outcome", () => {
+    // Crash or abnormal exit: the claim file survives its owner and the
+    // route stays refused — there is no deadline by which a hold expires.
+    claim("route-i", { recoveryDeadlineMs: monotonicNowMs() - 1 });
+    expect(pendingRecoveryReason("route-i")).toBeDefined();
+    expect("reason" in acquire("route-i")).toBe(true);
   });
 
   it("refuses an unreadable marker file", () => {
-    const a = claim("route-h");
+    const a = claim("route-j");
     expect(a).toBeDefined();
-    const file = join(markerDir, "route-h", `${a!.claimId}.json`);
+    const file = join(markerDir, "route-j", `${a!.claimId}.json`);
     writeFileSync(file, "not json{{{", "utf-8");
-    expect(pendingRecoveryReason("route-h")).toContain("unreadable");
+    expect(pendingRecoveryReason("route-j")).toContain("unreadable");
+    expect("reason" in acquire("route-j")).toBe(true);
   });
 
   it("refuses a marker record belonging to a different route", () => {
-    const dir = join(markerDir, "route-i");
+    const dir = join(markerDir, "route-k");
     mkdirSync(dir, { recursive: true });
     writeFileSync(
       join(dir, "foreign.json"),
@@ -140,47 +300,15 @@ describe("fail-closed admission", () => {
         testId: "t",
         pid: 1,
         outputDir: "/tmp/x",
-        callerDeadlineMs: 0,
-        stopDeadlineMs: 0,
-        recoveryDeadlineMs: monotonicNowMs() + 99999,
         claimId: "foreign",
       }),
       "utf-8",
     );
-    expect(pendingRecoveryReason("route-i")).toContain("foreign");
+    expect(pendingRecoveryReason("route-k")).toContain("foreign");
+    expect("reason" in acquire("route-k")).toBe(true);
   });
 
   it("still honours the pre-#192 single-file layout", () => {
-    const legacy = join(markerDir, "route-j.json");
-    writeFileSync(
-      legacy,
-      JSON.stringify({
-        schema: "ae-test.pending-recovery/v1",
-        routeId: "route-j",
-        testId: "legacy",
-        pid: 1,
-        outputDir: "/tmp/x",
-        callerDeadlineMs: 0,
-        stopDeadlineMs: 0,
-        recoveryDeadlineMs: monotonicNowMs() + 99999,
-      }),
-      "utf-8",
-    );
-    expect(pendingRecoveryReason("route-j")).toContain("in flight");
-  });
-
-  it("fails closed when the marker store is unreachable", () => {
-    // A file where the marker directory should be: readdir throws.
-    const blocker = join(markerDir, "blocker");
-    writeFileSync(blocker, "x", "utf-8");
-    process.env.AE_TEST_PENDING_DIR = blocker;
-    expect(pendingRecoveryReason("route-k")).toContain("unreachable");
-    expect(claim("route-k")).toBeUndefined();
-    // settle on an unclaimed generation is a no-op, not a throw.
-    expect(() => settlePendingRecovery(undefined, "recovered")).not.toThrow();
-  });
-
-  it("treats a recovered legacy marker as released", () => {
     const legacy = join(markerDir, "route-l.json");
     writeFileSync(
       legacy,
@@ -190,43 +318,77 @@ describe("fail-closed admission", () => {
         testId: "legacy",
         pid: 1,
         outputDir: "/tmp/x",
-        callerDeadlineMs: 0,
-        stopDeadlineMs: 0,
-        recoveryDeadlineMs: monotonicNowMs() + 99999,
+      }),
+      "utf-8",
+    );
+    expect(pendingRecoveryReason("route-l")).toContain("legacy");
+    expect("reason" in acquire("route-l")).toBe(true);
+  });
+
+  it("refuses a legacy marker claiming a recovered outcome", () => {
+    // Same forgery at the legacy path: `recovered` is never a stored
+    // outcome, so the file is corrupt and holds the route.
+    writeFileSync(
+      join(markerDir, "route-l2.json"),
+      JSON.stringify({
+        schema: "ae-test.pending-recovery/v1",
+        routeId: "route-l2",
+        testId: "legacy",
+        pid: 1,
+        outputDir: "/tmp/x",
         outcome: "recovered",
         finishedAtMs: monotonicNowMs(),
       }),
       "utf-8",
     );
-    expect(pendingRecoveryReason("route-l")).toBeUndefined();
-    expect(existsSync(legacy)).toBe(true);
+    expect("reason" in acquire("route-l2")).toBe(true);
   });
 
-  it("refuses admission when the store reads but cannot accept a claim", () => {
-    // Readable directory, unwritable: a deferred recovery could not leave
-    // a cross-process hold, so the run must be refused before launch.
+  it("fails closed when the marker store is unreachable", () => {
+    // A file where the marker directory should be: readdir throws.
+    const blocker = join(markerDir, "blocker");
+    writeFileSync(blocker, "x", "utf-8");
+    process.env.AE_TEST_PENDING_DIR = blocker;
+    expect(pendingRecoveryReason("route-m")).toContain("unreachable");
+    expect(claim("route-m")).toBeUndefined();
+    const acquired = acquire("route-m");
+    expect("reason" in acquired).toBe(true);
+    // settle on an unclaimed generation is a no-op, not a throw.
+    expect(() => settlePendingRecovery(undefined, "recovered")).not.toThrow();
+  });
+
+  it("refuses acquisition when the store cannot accept a claim", () => {
+    // Readable directory, unwritable: a run that cannot leave a hold must
+    // be refused before launch — admission without ownership is no
+    // admission at all.
     chmodSync(markerDir, 0o555);
     try {
-      const reason = pendingRecoveryReason("route-m");
-      expect(reason).toContain("not writable");
+      const acquired = acquire("route-n");
+      expect("reason" in acquired).toBe(true);
+      if ("reason" in acquired) {
+        expect(acquired.reason).toContain("unwritable");
+      }
     } finally {
       chmodSync(markerDir, 0o755);
     }
-    // Once writable again, admission succeeds — the probe leaves nothing.
-    expect(pendingRecoveryReason("route-m")).toBeUndefined();
+    // Once writable again, acquisition succeeds — and leaves its own
+    // claim behind, released explicitly.
+    const acquired = acquire("route-n");
+    expect("claim" in acquired).toBe(true);
+    if ("claim" in acquired) {
+      releasePendingRecovery(acquired.claim);
+    }
   });
 
   it("refuses markers whose schema is not the valid claim shape", () => {
-    const dir = join(markerDir, "route-n");
+    const dir = join(markerDir, "route-o");
     mkdirSync(dir, { recursive: true });
     const base = {
-      routeId: "route-n",
+      routeId: "route-o",
       testId: "t",
       pid: 1,
       outputDir: "/tmp/x",
-      callerDeadlineMs: 0,
-      stopDeadlineMs: 0,
-      recoveryDeadlineMs: monotonicNowMs() + 99999,
+      claimId: "",
     };
     for (const [name, schema] of [
       ["v3.json", "ae-test.pending-recovery/v3"],
@@ -239,48 +401,45 @@ describe("fail-closed admission", () => {
         JSON.stringify({ ...base, schema, claimId: name.slice(0, -5) }),
         "utf-8",
       );
-      expect(pendingRecoveryReason("route-n")).toContain("corrupt");
+      expect(pendingRecoveryReason("route-o")).toContain("corrupt");
+      expect("reason" in acquire("route-o")).toBe(true);
       rmSync(join(dir, name));
     }
   });
 
   it("refuses a claim record whose claimId does not match its filename", () => {
-    const dir = join(markerDir, "route-o");
+    const dir = join(markerDir, "route-p");
     mkdirSync(dir, { recursive: true });
     writeFileSync(
       join(dir, "filename-claim.json"),
-      JSON.stringify({
-        schema: "ae-test.pending-recovery/v2",
-        routeId: "route-o",
-        testId: "t",
-        pid: 1,
-        outputDir: "/tmp/x",
-        callerDeadlineMs: 0,
-        stopDeadlineMs: 0,
-        recoveryDeadlineMs: monotonicNowMs() + 99999,
-        claimId: "different-claim",
-      }),
-      "utf-8",
-    );
-    expect(pendingRecoveryReason("route-o")).toContain("corrupt");
-  });
-
-  it("refuses a v2 claim record placed at the legacy path", () => {
-    writeFileSync(
-      join(markerDir, "route-p.json"),
       JSON.stringify({
         schema: "ae-test.pending-recovery/v2",
         routeId: "route-p",
         testId: "t",
         pid: 1,
         outputDir: "/tmp/x",
-        callerDeadlineMs: 0,
-        stopDeadlineMs: 0,
-        recoveryDeadlineMs: monotonicNowMs() + 99999,
-        claimId: "abc",
+        claimId: "different-claim",
       }),
       "utf-8",
     );
     expect(pendingRecoveryReason("route-p")).toContain("corrupt");
+    expect("reason" in acquire("route-p")).toBe(true);
+  });
+
+  it("refuses a v2 claim record placed at the legacy path", () => {
+    writeFileSync(
+      join(markerDir, "route-q.json"),
+      JSON.stringify({
+        schema: "ae-test.pending-recovery/v2",
+        routeId: "route-q",
+        testId: "t",
+        pid: 1,
+        outputDir: "/tmp/x",
+        claimId: "abc",
+      }),
+      "utf-8",
+    );
+    expect(pendingRecoveryReason("route-q")).toContain("corrupt");
+    expect("reason" in acquire("route-q")).toBe(true);
   });
 });

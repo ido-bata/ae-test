@@ -23,19 +23,32 @@ import type { RunSummary } from "../../dist/index.js";
 let resultsDir: string;
 let specsDir: string;
 let projectDir: string;
+let pendingDir: string;
+let savedPendingDir: string | undefined;
 let specCounter: number;
 
 beforeEach(() => {
   resultsDir = mkdtempSync(join(tmpdir(), "ae-test-fault-"));
   specsDir = mkdtempSync(join(tmpdir(), "ae-test-fault-specs-"));
   projectDir = mkdtempSync(join(tmpdir(), "ae-test-fault-projects-"));
+  // Fault injections leave route claims unreconciled on purpose
+  // (issue #192); each test gets its own marker store so one case's
+  // hold cannot refuse the next case's admission.
+  pendingDir = mkdtempSync(join(tmpdir(), "ae-test-pending-"));
+  savedPendingDir = process.env.AE_TEST_PENDING_DIR;
+  process.env.AE_TEST_PENDING_DIR = pendingDir;
   writeFileSync(join(projectDir, "fixture.aep"), "placeholder");
   (globalThis as { __bodies?: string[] }).__bodies = [];
   specCounter = 0;
 });
 
 afterEach(() => {
-  for (const dir of [resultsDir, specsDir, projectDir]) {
+  if (savedPendingDir === undefined) {
+    delete process.env.AE_TEST_PENDING_DIR;
+  } else {
+    process.env.AE_TEST_PENDING_DIR = savedPendingDir;
+  }
+  for (const dir of [resultsDir, specsDir, projectDir, pendingDir]) {
     rmSync(dir, { recursive: true, force: true });
   }
 });

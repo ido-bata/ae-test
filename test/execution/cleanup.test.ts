@@ -21,17 +21,30 @@ import { exitCodeFor, formatRun, HostNotOwnedError, run } from "../../dist/index
 let resultsDir: string;
 let specsDir: string;
 let projectDir: string;
+let pendingDir: string;
+let savedPendingDir: string | undefined;
 
 beforeEach(() => {
   resultsDir = mkdtempSync(join(tmpdir(), "ae-test-cleanup-"));
   specsDir = mkdtempSync(join(tmpdir(), "ae-test-specs-"));
   projectDir = mkdtempSync(join(tmpdir(), "ae-test-projects-"));
+  // A teardown or launch failure leaves this test's route claim
+  // unreconciled on purpose (issue #192); each test gets its own marker
+  // store so that hold cannot refuse the next test's admission.
+  pendingDir = mkdtempSync(join(tmpdir(), "ae-test-pending-"));
+  savedPendingDir = process.env.AE_TEST_PENDING_DIR;
+  process.env.AE_TEST_PENDING_DIR = pendingDir;
   writeFileSync(join(projectDir, "fixture.aep"), "placeholder");
   (globalThis as { __bodies?: string[] }).__bodies = [];
 });
 
 afterEach(() => {
-  for (const dir of [resultsDir, specsDir, projectDir]) {
+  if (savedPendingDir === undefined) {
+    delete process.env.AE_TEST_PENDING_DIR;
+  } else {
+    process.env.AE_TEST_PENDING_DIR = savedPendingDir;
+  }
+  for (const dir of [resultsDir, specsDir, projectDir, pendingDir]) {
     rmSync(dir, { recursive: true, force: true });
   }
 });

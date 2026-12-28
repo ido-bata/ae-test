@@ -24,7 +24,9 @@ import type { AfterEffects } from "@ido-bata/ae-a8n";
 import { monotonicNowMs } from "./clock.js";
 import {
   claimPendingRecovery,
+  markClaimRecovery,
   settlePendingRecovery,
+  type PendingRecoveryClaimId,
 } from "./pending.js";
 import type { RunDeadline } from "../runner.js";
 import type { TestFixture } from "../fixture.js";
@@ -64,6 +66,14 @@ export type DeferredRecoveryWork = {
    * carries `returnedAtMs: null` rather than a invented time.
    */
   readonly receiptAtMs: () => number | undefined;
+  /**
+   * The route-ownership claim `session()` acquired before launch (issue
+   * #192). Present for every normal run; absent only on the managed
+   * fake's delegated path, whose grant — not a marker — is the admission.
+   * The tracker marks it `phase: "recovery"` with the run's deadlines and
+   * settles exactly this generation; it never claims a second marker.
+   */
+  readonly pendingClaim?: PendingRecoveryClaimId | undefined;
 };
 
 type RecoveryEvent = {
@@ -132,17 +142,29 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
 
     // While this recovery is unreconciled, no other run may launch on the
     // route — in this process or a separate CLI invocation (issue #189).
-    // Each generation claims its own marker so concurrent recoveries on
-    // the same route never release each other early (issue #192).
-    const claim = claimPendingRecovery({
-      routeId: work.fixture.routeId,
-      testId: work.testId,
-      pid: process.pid,
-      outputDir: work.outputDir,
-      callerDeadlineMs: work.deadline.callerDeadlineMs,
-      stopDeadlineMs: work.deadline.stopDeadlineMs,
-      recoveryDeadlineMs: work.deadline.recoveryDeadlineMs,
-    });
+    // Ownership was already claimed before launch; the tracker only
+    // upgrades that same claim to the recovery phase. The delegated
+    // managed path holds no pre-launch claim, so it falls back to a
+    // best-effort claim of its own (issue #192).
+    let claim: PendingRecoveryClaimId | undefined;
+    if (work.pendingClaim !== undefined) {
+      markClaimRecovery(work.pendingClaim, {
+        callerDeadlineMs: work.deadline.callerDeadlineMs,
+        stopDeadlineMs: work.deadline.stopDeadlineMs,
+        recoveryDeadlineMs: work.deadline.recoveryDeadlineMs,
+      });
+      claim = work.pendingClaim;
+    } else {
+      claim = claimPendingRecovery({
+        routeId: work.fixture.routeId,
+        testId: work.testId,
+        pid: process.pid,
+        outputDir: work.outputDir,
+        callerDeadlineMs: work.deadline.callerDeadlineMs,
+        stopDeadlineMs: work.deadline.stopDeadlineMs,
+        recoveryDeadlineMs: work.deadline.recoveryDeadlineMs,
+      });
+    }
     if (claim === undefined) {
       mark(
         "pending-marker-unavailable",
@@ -367,6 +389,10 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
     }
     // `recovered` releases this generation's claim; every other outcome
     // keeps the marker refusing admission until an operator reconciles.
-    settlePendingRecovery(claim, outcome);
+    // The record's "unrecovered" is the claim store's "unreconciled".
+    settlePendingRecovery(
+      claim,
+      outcome === "unrecovered" ? "unreconciled" : outcome,
+    );
   })();
 }
