@@ -28,7 +28,10 @@ import {
   settlePendingRecovery as settleClaimOutcome,
   type PendingRecoveryClaimId,
 } from "./recovery/pending.js";
-import { launchRejectionMayHaveStartedHost } from "./recovery/launch-rejection.js";
+import {
+  launchRejectionMayHaveStartedHost,
+  type LaunchRejectionEvidence,
+} from "./recovery/launch-rejection.js";
 import {
   FAKE_TRANSPORT_KIND,
   REAL_TRANSPORT_KIND,
@@ -320,7 +323,9 @@ export class TestFixture {
             : { timeoutMs: this.#options.timeoutMs }),
         });
       } catch (error) {
-        if (launchRejectionMayHaveStartedHost(error)) {
+        if (
+          launchRejectionMayHaveStartedHost(error, this.launchRejectionEvidence())
+        ) {
           this.#launchUnreconciled = true;
         } else {
           this.releasePendingRecovery();
@@ -347,6 +352,30 @@ export class TestFixture {
       this.#session = session;
     }
     return this.#session;
+  }
+
+  /**
+   * Evidence for classifying a launch rejection (issue #192): the
+   * injected transport's own `pendingLaunch()` answer and its kind,
+   * observed after the rejection settled. Internal to recovery — the
+   * deferred tracker reads the same evidence so both paths apply one
+   * judgement. Absent transport or a failed probe yields `undefined`,
+   * which proves nothing and keeps the claim.
+   */
+  launchRejectionEvidence(): LaunchRejectionEvidence {
+    const transport = this.#options.transport;
+    let pendingLaunch: unknown;
+    if (transport?.pendingLaunch !== undefined) {
+      try {
+        pendingLaunch = transport.pendingLaunch();
+      } catch {
+        pendingLaunch = undefined;
+      }
+    }
+    return {
+      pendingLaunch,
+      transportKind: transport?.kind ?? "script-invocation",
+    };
   }
 
   /**
