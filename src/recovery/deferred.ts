@@ -258,7 +258,12 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
         } else if (settled.error !== undefined) {
           mark("launch-failed", describeError(settled.error));
           detail = `launch rejected after the caller deadline: ${describeError(settled.error)}`;
-          if (launchRejectionMayHaveStartedHost(settled.error)) {
+          if (
+            launchRejectionMayHaveStartedHost(
+              settled.error,
+              work.fixture.launchRejectionEvidence(),
+            )
+          ) {
             // The rejection cannot prove no host exists: the claim keeps
             // refusing admission until permitted management reconciles it
             // — "recovered" would release a route an After Effects may

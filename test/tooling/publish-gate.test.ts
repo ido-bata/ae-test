@@ -291,6 +291,10 @@ describe("the gate as the workflow runs it", () => {
     writeFileSync(tarball, "not really a tarball, but the shasum is all the gate reads");
     output = join(dir, "github-output");
     git("init", "-q");
+    // The fixture repo must not run the developer machine's git hooks —
+    // a global core.hooksPath would fire personal hooks (e.g. a linter)
+    // inside the throwaway repository and fail its commits.
+    git("config", "core.hooksPath", join(dir, "no-hooks"));
     writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "@ido-bata/ae-test", version: NEXT }));
     git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "release");
     git("update-ref", "refs/remotes/origin/main", "HEAD");

@@ -16,14 +16,21 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
+import type { HostTransport } from "@ido-bata/ae-a8n";
 
 import {
   exitCodeFor,
   formatRun,
   monotonicNowMs,
+  RouteGate,
   run,
 } from "../../dist/index.js";
-import type { RunDeadline, RunOptions, RunSummary } from "../../dist/index.js";
+import type {
+  RouteRecord,
+  RunDeadline,
+  RunOptions,
+  RunSummary,
+} from "../../dist/index.js";
 
 type ReportSnapshot = Pick<RunSummary, "results" | "partial">;
 
@@ -1175,6 +1182,157 @@ describe("a launch that rejects with the host unproven", () => {
     );
     expect(nextTransport.launches).toBe(0);
     expect(next.results[0]?.failure?.name).toBe("RouteAdmissionError");
+  });
+});
+
+/**
+ * A transport that is not the in-process fake: `kind` decides the route,
+ * and its `pendingLaunch()` — or the lack of one — is the only evidence
+ * about whether a rejected launch left a host behind (issue #192). The
+ * bundled route record does not list `transport:*` routes, so these
+ * tests admit the route through an explicit gate record.
+ */
+class ScriptKindTransport implements HostTransport {
+  readonly kind = "script-invocation";
+  launches = 0;
+  available(): Promise<boolean> {
+    return Promise.resolve(true);
+  }
+  launch(): Promise<void> {
+    this.launches += 1;
+    return Promise.reject(new Error("spawn failed"));
+  }
+  invoke(): Promise<void> {
+    return Promise.reject(new Error("must not be invoked"));
+  }
+  ownership() {
+    return { kind: "unknown" as const, evidence: "test" };
+  }
+  close(): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
+/** Same route, but the transport attests it kept no spawn record. */
+class ScriptKindAttestingTransport extends ScriptKindTransport {
+  pendingLaunch(): null {
+    return null;
+  }
+}
+
+/** Same route, but the transport kept a pending-launch record. */
+class ScriptKindRecordTransport extends ScriptKindTransport {
+  pendingLaunch() {
+    return {
+      pid: 515151,
+      startedAt: Date.now() - 1_000,
+      executable: "/fake/AfterFX",
+      presentAtLastLookup: true,
+      session: null,
+    };
+  }
+}
+
+function scriptKindOptions(
+  file: string,
+  transport: ScriptKindTransport,
+  overrides: Partial<RunOptions> = {},
+): RunOptions {
+  const record: RouteRecord = {
+    version: 1,
+    routes: [
+      {
+        id: "transport:script-invocation",
+        platform: "any",
+        entrypoint: "test",
+        containment: "test",
+        deadline: "test",
+        ownership: "test",
+        evidence: "test",
+        qualification: "qualified",
+        hardTimeout: {
+          osProcess: false,
+          independentDeadline: false,
+          nonEscapeContainment: false,
+        },
+      },
+    ],
+  };
+  return options(file, {
+    transport,
+    routeGate: new RouteGate(record),
+    ...overrides,
+  });
+}
+
+describe("a launch rejection on a non-fake transport", () => {
+  const specBody = `test("first", async ({ ae }) => { await ae.version(); });`;
+
+  it("keeps the route refused when the rejection cannot prove no host exists", async () => {
+    const file = writeSpec("realkind-unproven.spec.ts", specBody);
+    const transport = new ScriptKindTransport();
+    const summary = await run(scriptKindOptions(file, transport));
+    expect(transport.launches).toBe(1);
+    expect(summary.results[0]?.status).toBe("failed");
+    expect(summary.results[0]?.failure?.phase).toBe("launch");
+
+    // The claim survives as unreconciled: the next run on the same route
+    // is refused before any launch — the audit counterexample is closed.
+    const markerDir = join(pendingDir, "transport-script-invocation");
+    const markers = existsSync(markerDir)
+      ? readdirSync(markerDir).filter((name) => name.endsWith(".json"))
+      : [];
+    expect(markers).toHaveLength(1);
+
+    const nextDir = mkdtempSync(join(tmpdir(), "ae-test-realkind-next-"));
+    extraDirs.push(nextDir);
+    const nextTransport = new ScriptKindTransport();
+    const next = await run(
+      scriptKindOptions(file, nextTransport, { resultsDir: nextDir }),
+    );
+    expect(nextTransport.launches).toBe(0);
+    expect(next.results[0]?.failure?.name).toBe("RouteAdmissionError");
+  });
+
+  it("keeps the route refused when the transport reports a pending launch", async () => {
+    const file = writeSpec("realkind-record.spec.ts", specBody);
+    const transport = new ScriptKindRecordTransport();
+    const summary = await run(scriptKindOptions(file, transport));
+    expect(summary.results[0]?.failure?.phase).toBe("launch");
+
+    const nextDir = mkdtempSync(join(tmpdir(), "ae-test-realkind-rec-"));
+    extraDirs.push(nextDir);
+    const nextTransport = new ScriptKindTransport();
+    const next = await run(
+      scriptKindOptions(file, nextTransport, { resultsDir: nextDir }),
+    );
+    expect(nextTransport.launches).toBe(0);
+    expect(next.results[0]?.failure?.name).toBe("RouteAdmissionError");
+  });
+
+  it("releases the route when the transport attests no pending launch", async () => {
+    const file = writeSpec("realkind-attested.spec.ts", specBody);
+    const transport = new ScriptKindAttestingTransport();
+    const summary = await run(scriptKindOptions(file, transport));
+    expect(summary.results[0]?.failure?.phase).toBe("launch");
+
+    const markerDir = join(pendingDir, "transport-script-invocation");
+    expect(
+      existsSync(markerDir)
+        ? readdirSync(markerDir).filter((name) => name.endsWith(".json"))
+        : [],
+    ).toHaveLength(0);
+
+    // The #150 contract holds on a real-kind route too: the next launch
+    // is admitted and re-proves ownership itself.
+    const nextDir = mkdtempSync(join(tmpdir(), "ae-test-realkind-ok-"));
+    extraDirs.push(nextDir);
+    const nextTransport = new ScriptKindAttestingTransport();
+    const next = await run(
+      scriptKindOptions(file, nextTransport, { resultsDir: nextDir }),
+    );
+    expect(nextTransport.launches).toBe(1);
+    expect(next.results[0]?.failure?.phase).toBe("launch");
   });
 });
 
