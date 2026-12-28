@@ -28,6 +28,7 @@ import {
   settlePendingRecovery as settleClaimOutcome,
   type PendingRecoveryClaimId,
 } from "./recovery/pending.js";
+import { launchRejectionMayHaveStartedHost } from "./recovery/launch-rejection.js";
 import {
   FAKE_TRANSPORT_KIND,
   REAL_TRANSPORT_KIND,
@@ -183,6 +184,14 @@ export class TestFixture {
   readonly #routeGate: RouteGate;
   readonly #routeId: string;
   #pendingClaim: PendingRecoveryClaimId | undefined;
+  /**
+   * Set when a launch rejected with the host started or unproven (issue
+   * #192): the route stays refused for this fixture's lifetime even after
+   * the claim is settled, because nothing has reconciled what may be
+   * running. Cleared never — reconciliation is an operator act on the
+   * marker store, not a fixture retry.
+   */
+  #launchUnreconciled = false;
 
   constructor(info: TestInfo, options: DelegatedFixtureOptions) {
     this.#info = info;
@@ -251,6 +260,13 @@ export class TestFixture {
       // unlisted route — including any transport kind this runner does not
       // recognize — is refused here, distinct from a test failure.
       this.#routeGate.admit(this.#routeId);
+      if (this.#launchUnreconciled) {
+        throw new RouteAdmissionError(
+          this.#routeId,
+          "a previous launch ended with the host started or unproven; " +
+            "the route stays refused until the pending-recovery marker is reconciled",
+        );
+      }
       // Cross-run ownership is claimed BEFORE launch and held until the
       // run's need for recovery is determined: released on clean
       // reconciliation, kept through deferred recovery, never erased by
@@ -274,13 +290,15 @@ export class TestFixture {
         }
         this.#pendingClaim = acquired.claim;
       }
-      // A launch that rejects established no session: there is nothing
-      // to recover, so this generation's claim is released and the next
-      // launch re-proves ownership itself — the same recovery contract
-      // the runner's circuit breaker already relies on (issue #150).
+      // A launch that rejects PROVABLY before any host exists releases
+      // this generation's claim: there is nothing to recover, and the
+      // next launch re-proves ownership itself — the same recovery
+      // contract the runner's circuit breaker already relies on
+      // (issue #150). A rejection that leaves the host started or
+      // unproven keeps the hold AND bars this fixture from launching
+      // again: an AE may exist that nobody has reconciled (issue #192).
       // A launch that RESOLVES and then fails (foreign-host refusal,
-      // teardown failure) keeps the hold: an AE may exist that nobody
-      // has reconciled (issue #192).
+      // teardown failure) keeps the hold the same way.
       let session: AfterEffects;
       try {
         session = await AfterEffects.launch({
@@ -302,7 +320,11 @@ export class TestFixture {
             : { timeoutMs: this.#options.timeoutMs }),
         });
       } catch (error) {
-        this.releasePendingRecovery();
+        if (launchRejectionMayHaveStartedHost(error)) {
+          this.#launchUnreconciled = true;
+        } else {
+          this.releasePendingRecovery();
+        }
         throw error;
       }
       const ownership = session.ownership();

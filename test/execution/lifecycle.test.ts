@@ -1018,6 +1018,166 @@ test("hangs", async () => { await globalThis.__gate3; });
   });
 });
 
+/**
+ * Launch resolves and the transport keeps a pending-launch record, then
+ * the readiness probe is refused: the driver reports HostLeftRunningError
+ * — the public rejection cannot prove no host exists (issue #192).
+ */
+class ProbeDeniedTransport extends FakeAfterEffectsTransport {
+  launches = 0;
+  override async launch(): Promise<void> {
+    this.launches += 1;
+    await super.launch();
+  }
+  pendingLaunch() {
+    return {
+      pid: 424242,
+      startedAt: Date.now() - 1_000,
+      executable: "/fake/AfterFX",
+      presentAtLastLookup: true,
+      session: null,
+    };
+  }
+  override invoke(): Promise<void> {
+    return Promise.reject(new Error("script delivery failed (-1743)"));
+  }
+}
+
+/** Launch answers only when released, then rejects with a pending record kept. */
+class GatedRejectTransport extends FakeAfterEffectsTransport {
+  launches = 0;
+  #release: (() => void) | undefined;
+  readonly #gate = new Promise<void>((resolvePromise) => {
+    this.#release = resolvePromise;
+  });
+  override async launch(): Promise<void> {
+    this.launches += 1;
+    await this.#gate;
+    throw new Error("spawn failed after the gate opened");
+  }
+  pendingLaunch() {
+    return {
+      pid: 434343,
+      startedAt: Date.now() - 1_000,
+      executable: "/fake/AfterFX",
+      presentAtLastLookup: true,
+      session: null,
+    };
+  }
+  release(): void {
+    this.#release?.();
+  }
+}
+
+describe("a launch that rejects with the host unproven", () => {
+  it("keeps the route refused after a HostLeftRunningError rejection", async () => {
+    const file = writeSpec(
+      "left-running.spec.ts",
+      `test("first", async ({ ae }) => { await ae.version(); });`,
+    );
+    const transport = new ProbeDeniedTransport();
+    const summary = await run(options(file, { transport }));
+    expect(transport.launches).toBe(1);
+    expect(summary.results[0]?.status).toBe("failed");
+    expect(summary.results[0]?.failure?.phase).toBe("launch");
+
+    // The claim survives as unreconciled: the marker file stays and the
+    // next run on the same route is refused before any launch (issue #192).
+    const markerDir = join(pendingDir, "runner-fake-host");
+    const markers = existsSync(markerDir)
+      ? readdirSync(markerDir).filter((name) => name.endsWith(".json"))
+      : [];
+    expect(markers).toHaveLength(1);
+    const marker = JSON.parse(
+      readFileSync(join(markerDir, markers[0] as string), "utf-8"),
+    ) as { outcome?: string };
+    expect(marker.outcome).toBe("unreconciled");
+
+    const nextDir = mkdtempSync(join(tmpdir(), "ae-test-left-running-"));
+    extraDirs.push(nextDir);
+    const nextTransport = new CountingLaunchTransport();
+    const next = await run(
+      options(file, { transport: nextTransport, resultsDir: nextDir }),
+    );
+    expect(nextTransport.launches).toBe(0);
+    expect(next.results[0]?.failure?.name).toBe("RouteAdmissionError");
+  });
+
+  it("releases the route after a provable not-started rejection", async () => {
+    const file = writeSpec(
+      "not-started.spec.ts",
+      `test("first", async ({ ae }) => { await ae.version(); });`,
+    );
+    // transport.launch() rejects before anything exists and the transport
+    // reports no pending launch — the #150 recovery contract: the next
+    // launch re-proves ownership itself (issue #192 control).
+    const transport = new FakeAfterEffectsTransport();
+    transport.launch = () => Promise.reject(new Error("spawn failed"));
+    const summary = await run(options(file, { transport }));
+    expect(summary.results[0]?.status).toBe("failed");
+    expect(summary.results[0]?.failure?.phase).toBe("launch");
+
+    const markerDir = join(pendingDir, "runner-fake-host");
+    expect(
+      existsSync(markerDir)
+        ? readdirSync(markerDir).filter((name) => name.endsWith(".json"))
+        : [],
+    ).toHaveLength(0);
+
+    const admittedDir = mkdtempSync(join(tmpdir(), "ae-test-not-started-"));
+    extraDirs.push(admittedDir);
+    const admitted = await run(options(file, { resultsDir: admittedDir }));
+    expect(admitted.results[0]?.status).toBe("passed");
+  });
+
+  it("settles unreconciled when a deferred launch rejects unproven", async () => {
+    const file = writeSpec(
+      "late-left-running.spec.ts",
+      `test("first", async ({ ae }) => { await ae.version(); });`,
+    );
+    const transport = new GatedRejectTransport();
+    const deadline = deadlineIn(800, 1_200, 4_000);
+    const pending = run(
+      options(file, {
+        transport,
+        deadline,
+        teardownTimeoutMs: 50,
+        drainTimeoutMs: 50,
+        timeoutMs: 30_000,
+      }),
+    );
+    for (let i = 0; i < 500 && transport.launches === 0; i += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    expect(transport.launches).toBe(1);
+    const summary = await pending;
+    expect(summary.results[0]?.failure?.recovery?.pending).toBe(true);
+
+    // The gated launch rejects inside the recovery window with the host
+    // unproven: the tracker must not record "recovered" — that outcome
+    // would release a route an After Effects may still hold (issue #192).
+    transport.release();
+    const record = await awaitRecoveryRecord();
+    expect(record.outcome).toBe("unrecovered");
+    expect(record.events?.map((event) => event.kind)).toContain("launch-failed");
+
+    const markerDir = join(pendingDir, "runner-fake-host");
+    const markers = existsSync(markerDir)
+      ? readdirSync(markerDir).filter((name) => name.endsWith(".json"))
+      : [];
+    expect(markers).toHaveLength(1);
+
+    const nextDir = mkdtempSync(join(tmpdir(), "ae-test-late-left-"));
+    extraDirs.push(nextDir);
+    const nextTransport = new CountingLaunchTransport();
+    const next = await run(
+      options(file, { transport: nextTransport, resultsDir: nextDir }),
+    );
+    expect(nextTransport.launches).toBe(0);
+    expect(next.results[0]?.failure?.name).toBe("RouteAdmissionError");
+  });
+});
+
 describe("a spec that fails to load", () => {
   it("is reported as its own failure while the rest of the suite still runs", async () => {
     const bad = writeSpec(

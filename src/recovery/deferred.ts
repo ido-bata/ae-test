@@ -22,6 +22,7 @@ import { join } from "node:path";
 import type { AfterEffects } from "@ido-bata/ae-a8n";
 
 import { monotonicNowMs } from "./clock.js";
+import { launchRejectionMayHaveStartedHost } from "./launch-rejection.js";
 import {
   claimPendingRecovery,
   markClaimRecovery,
@@ -257,6 +258,14 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
         } else if (settled.error !== undefined) {
           mark("launch-failed", describeError(settled.error));
           detail = `launch rejected after the caller deadline: ${describeError(settled.error)}`;
+          if (launchRejectionMayHaveStartedHost(settled.error)) {
+            // The rejection cannot prove no host exists: the claim keeps
+            // refusing admission until permitted management reconciles it
+            // — "recovered" would release a route an After Effects may
+            // still be holding (issue #192).
+            outcome = "unrecovered";
+            detail = `${detail}; host started or unproven — claim stays refused`;
+          }
         } else {
           mark("launch-settled");
         }
