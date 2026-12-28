@@ -47,7 +47,7 @@ import {
   HostNotOwnedError,
   TestContextRevokedError,
   TestFixture,
-  type FixtureOptions,
+  type DelegatedFixtureOptions,
 } from "./fixture.js";
 import { RouteAdmissionError, RouteGate } from "./admission/route-gate.js";
 import { fixedSpec, runManaged } from "./admission/managed.js";
@@ -161,16 +161,6 @@ export type RunOptions = {
    * shipped `.config/debug-routes.json` record; tests inject a fixture record.
    */
   readonly routeGate?: RouteGate;
-  /**
-   * Cross-run pending-recovery exclusion for every fixture in the run.
-   * By default `session()` refuses while any deferred recovery claim on
-   * the route is unreconciled, failing closed when the marker store is
-   * unreachable or unwritable. `EXTERNAL_ADMISSION` delegates that
-   * exclusion to an outside mechanism that actually assumed admission —
-   * minted only after a verified external admission (managed fake grant);
-   * not settable by a normal run (issue #192).
-   */
-  readonly pendingRecoveryDelegation?: typeof EXTERNAL_ADMISSION;
   /**
    * Independent readback source for `context.readback` (#183): target state
    * acquired outside the operation's send path. A source object is shared
@@ -422,9 +412,24 @@ export async function run(options: RunOptions): Promise<RunSummary> {
   return runSuite(options);
 }
 
+/**
+ * @internal Capabilities only an in-process caller that already verified
+ * an external admission may pass — today just the managed fake's grant.
+ * Not part of `RunOptions`: the public `run()` surface cannot declare its
+ * way past route-ownership claims (issue #192).
+ */
+type RunInternals = {
+  readonly pendingRecoveryDelegation?: typeof EXTERNAL_ADMISSION;
+};
+
 /** Internal declarations use the normal lifecycle without loading specs or
  * reading or clearing another suite's global registration state. */
-export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cleanupDeadline?: number): Promise<RunSummary> {
+export async function runSuite(
+  options: RunOptions,
+  fixed?: TestDeclaration,
+  cleanupDeadline?: number,
+  internals?: RunInternals,
+): Promise<RunSummary> {
   if (options.deadline !== undefined) {
     validateRunDeadline(options.deadline);
   }
@@ -582,9 +587,9 @@ export async function runSuite(options: RunOptions, fixed?: TestDeclaration, cle
       onLaunchSettled: settlePendingRecovery,
       runId,
       routeGate,
-      ...(options.pendingRecoveryDelegation === undefined
+      ...(internals?.pendingRecoveryDelegation === undefined
         ? {}
-        : { pendingRecoveryDelegation: options.pendingRecoveryDelegation }),
+        : { pendingRecoveryDelegation: internals.pendingRecoveryDelegation }),
       callerWaitAtMs,
       receiptAtMs: () => receiptMark.atMs,
       ...(options.readback === undefined ? {} : { readback: options.readback }),
@@ -807,7 +812,11 @@ type OneTestOptions = {
   runId: string;
   /** Debug-route gate shared by every fixture in the run. */
   routeGate: RouteGate;
-  /** Cross-run pending-recovery delegation; see RunOptions. */
+  /**
+   * Cross-run route-ownership delegation, set only through `runSuite`'s
+   * internal channel after an external admission verified (managed fake
+   * grant). Absent for every public `run()` caller (issue #192).
+   */
   pendingRecoveryDelegation?: typeof EXTERNAL_ADMISSION | undefined;
   /** Independent readback source (or per-session factory) for `context.readback`. */
   readback?: IndependentReadbackSource | ReadbackSourceFactory;
@@ -844,7 +853,7 @@ async function runOne(
     outputDir,
   };
 
-  const fixtureOptions: FixtureOptions = {
+  const fixtureOptions: DelegatedFixtureOptions = {
     resultsDir: outputDir,
     ...(options.projectsDir === undefined ? {} : { projectsDir: options.projectsDir }),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
@@ -1179,9 +1188,23 @@ async function runOne(
         body: bodyStarted && !bodySettled ? bodyPromise : undefined,
         teardown: deferredTeardown,
         receiptAtMs: options.receiptAtMs ?? (() => undefined),
+        pendingClaim: fixture.pendingRecoveryClaim,
       };
       void trackDeferredRecovery(work);
       deferredRecoveryPending = true;
+    } else if (cleanup?.status === "ok") {
+      // The run's need for recovery is determined: teardown verified the
+      // session closed, so this generation's ownership claim is released.
+      fixture.releasePendingRecovery();
+    } else if (fixture.pendingRecoveryClaim !== undefined) {
+      // A claim is still held only when launch resolved and something
+      // after it failed without deferred recovery — teardown failed,
+      // the host was refused, or the run ended mid-cleanup. The need
+      // for recovery is determined but unmet: record the claim
+      // unreconciled so it keeps refusing admission until an operator
+      // verifies closure (issue #192). A rejected launch released its
+      // own claim inside session() and never reaches here.
+      fixture.settlePendingRecovery("unreconciled");
     }
   }
 

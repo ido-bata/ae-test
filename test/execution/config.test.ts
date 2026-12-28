@@ -644,7 +644,7 @@ describe("CLI deferred recovery", () => {
     };
     expect(secondReport.results[0]?.failure?.name).toBe("RouteAdmissionError");
     expect(secondReport.results[0]?.failure?.admission?.reason).toMatch(
-      /deferred recovery/,
+      /unreconciled ownership/,
     );
     expect(secondReport.results[0]?.session?.launched).toBe(false);
 
