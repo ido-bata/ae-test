@@ -148,6 +148,14 @@ export type RunOptions = {
    * teardown begins. Defaults to 5000.
    */
   readonly drainTimeoutMs?: number;
+  /**
+   * Bound on importing each spec file, in milliseconds (issue #201).
+   * Defaults to 30000; the run's caller deadline, when given, tightens it.
+   * A file that exceeds the bound is a load failure — the import cannot be
+   * cancelled and keeps running detached, but its late registrations are
+   * excluded from the run.
+   */
+  readonly specLoadTimeoutMs?: number;
   /** Write ae-devtools-schema conformance evidence for this run. */
   readonly conformance?: ConformanceRunOptions;
   /**
@@ -222,6 +230,14 @@ class TestTimeoutError extends Error {
   }
 }
 
+/** A spec file's module did not finish importing within its bound. */
+class SpecLoadTimeoutError extends Error {
+  constructor(file: string, timeoutMs: number) {
+    super(`spec file ${file} did not finish loading within ${timeoutMs}ms`);
+    this.name = "SpecLoadTimeoutError";
+  }
+}
+
 /** The run was asked to stop (SIGINT/SIGTERM, or an aborted signal) mid-test. */
 class RunInterruptedError extends Error {
   constructor(phase: "launch" | "body" | "") {
@@ -259,6 +275,15 @@ class RunDeadlineError extends Error {
  * will never settle.
  */
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
+
+/**
+ * Bound on importing one spec file (issue #201). A module whose top-level
+ * await never settles would otherwise stall the whole run before any test
+ * starts — the one phase of the one-shot path that had no finite default.
+ * The import itself cannot be cancelled; on expiry the file is recorded as
+ * a load failure and any declarations it registers later are excluded.
+ */
+const DEFAULT_SPEC_LOAD_TIMEOUT_MS = 30_000;
 
 /**
  * Slack added to the per-operation timeout when no explicit teardown
@@ -352,6 +377,14 @@ type SpecLoadError = {
   readonly error: unknown;
 };
 
+type SpecLoadBounds = {
+  readonly signal?: AbortSignal | undefined;
+  /** Per-file import bound; already resolved to a concrete value. */
+  readonly timeoutMs: number;
+  /** Caller-facing wait bound shared by the whole run, if any. */
+  readonly callerWaitAtMs?: number | undefined;
+};
+
 /**
  * Imports each spec file, collecting per-file failures instead of throwing.
  *
@@ -359,23 +392,88 @@ type SpecLoadError = {
  * evidence down with it; the exported `loadTestFiles` keeps its
  * fail-fast contract for programmatic callers. An aborted signal stops
  * the remaining imports — there is nothing left to run them for.
+ *
+ * Each import is bounded (issue #201): a spec whose top-level await never
+ * settles used to stall the run before any test — and before the deadline
+ * machinery, which only watches launch/body/drain/teardown — could engage.
+ * On expiry the file becomes a load failure and the next file is tried.
  */
 async function loadSpecsIsolated(
   files: readonly string[],
-  signal: AbortSignal | undefined,
+  bounds: SpecLoadBounds,
 ): Promise<SpecLoadError[]> {
   loadGeneration += 1;
   const errors: SpecLoadError[] = [];
   for (const file of files) {
-    if (signal?.aborted === true) {
+    if (bounds.signal?.aborted === true) {
       break;
     }
     const absolute = resolve(file);
     setDeclaringFile(absolute);
+    // The tighter of the per-file bound and the run's caller deadline:
+    // loading is part of the caller's wait, not a phase the deadline
+    // resets for. An already-expired caller deadline is different: the
+    // run is judged at the launch boundary (RunDeadlineError), so specs
+    // still load — bounded by the per-file timeout alone — or a fast
+    // import would be misreported as a load failure.
+    const callerRemainingMs =
+      bounds.callerWaitAtMs === undefined
+        ? Number.POSITIVE_INFINITY
+        : bounds.callerWaitAtMs - monotonicNowMs();
+    const boundMs =
+      callerRemainingMs > 0
+        ? Math.min(bounds.timeoutMs, callerRemainingMs)
+        : bounds.timeoutMs;
+    if (boundMs <= 0) {
+      errors.push({
+        file: absolute,
+        error: new SpecLoadTimeoutError(projectRelative(absolute), boundMs),
+      });
+      continue;
+    }
+    const importing = import(`${pathToFileURL(absolute).href}?run=${loadGeneration}`);
+    // The import cannot be cancelled. If the bound expires first, keep a
+    // handler attached so a late rejection is never unhandled. A module
+    // that resolves after its bound can still register `test()` calls —
+    // attributed to whichever file is loading at that moment, the same
+    // honest-limitation class as a body that keeps running past its
+    // timeout (`bodyStillRunning`); they are not part of this file's
+    // load failure and are not excluded here.
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: () => void = () => {};
+    const interrupted = new Promise<"aborted">((resolvePromise) => {
+      onAbort = () => resolvePromise("aborted");
+      if (bounds.signal?.aborted === true) {
+        onAbort();
+      } else {
+        bounds.signal?.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+    const expired = new Promise<"expired">((resolvePromise) => {
+      // setTimeout clamps delays past 2^31-1 to ~1ms; a configured bound
+      // that large is already past any sane wait, so clamp explicitly.
+      timer = setTimeout(() => resolvePromise("expired"), Math.min(boundMs, 0x7fffffff));
+    });
     try {
-      await import(`${pathToFileURL(absolute).href}?run=${loadGeneration}`);
+      const outcome = await Promise.race([importing, interrupted, expired]);
+      if (outcome === "aborted") {
+        void importing.catch(() => {});
+        break;
+      }
+      if (outcome === "expired") {
+        void importing.catch(() => {});
+        errors.push({
+          file: absolute,
+          error: new SpecLoadTimeoutError(projectRelative(absolute), boundMs),
+        });
+      }
     } catch (error) {
       errors.push({ file: absolute, error });
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      bounds.signal?.removeEventListener("abort", onAbort);
     }
   }
   return errors;
@@ -470,7 +568,13 @@ export async function runSuite(
   // A spec that fails to import is that file's failure, not the whole run's:
   // the remaining files still load and execute, and the report keeps the
   // load error next to the results it did produce.
-  const loadErrors = fixed ? [] : await loadSpecsIsolated(options.files, options.signal);
+  const loadErrors = fixed
+    ? []
+    : await loadSpecsIsolated(options.files, {
+        signal: options.signal,
+        timeoutMs: options.specLoadTimeoutMs ?? DEFAULT_SPEC_LOAD_TIMEOUT_MS,
+        callerWaitAtMs,
+      });
 
   const capabilityFilter = options.capabilityFilter;
   const declared = (fixed ? [fixed] : registeredTests()).filter(
@@ -900,6 +1004,16 @@ async function runOne(
   let bodyPromise: Promise<unknown> | undefined;
   let deferredTeardown: Promise<CleanupOutcome | undefined> | undefined;
   let deferredRecoveryPending = false;
+  // Per-phase wall times on the monotonic clock (issue #201): launch,
+  // the bounded body wait, the post-timeout settle drain, and the
+  // teardown wait — reported separately so a slow launch is never
+  // conflated with slow processing or slow reclamation.
+  const timing: {
+    launchMs?: number;
+    bodyMs?: number;
+    drainMs?: number;
+    teardownMs?: number;
+  } = {};
 
   try {
     // An abort that landed between the scheduler's check and here must not
@@ -914,15 +1028,22 @@ async function runOne(
       throw new RunDeadlineError("launch", "caller");
     }
     launchAttempted = true;
-    session = await launchSession(
-      fixture,
-      options.signal,
-      options.deadline,
-      options.callerWaitAtMs,
-      (launching) => {
-        deferredLaunch = launching;
-      },
-    );
+    const launchBeganMs = monotonicNowMs();
+    try {
+      session = await launchSession(
+        fixture,
+        options.signal,
+        options.deadline,
+        options.callerWaitAtMs,
+        (launching) => {
+          deferredLaunch = launching;
+        },
+      );
+    } finally {
+      // Launch time is measured even when it fails: a slow refusal and a
+      // fast one are different evidence (issue #201).
+      timing.launchMs = monotonicNowMs() - launchBeganMs;
+    }
     launched = true;
     options.onLaunchSettled?.();
     // The baseline directory is environment-scoped, and the environment is
@@ -1054,13 +1175,18 @@ async function runOne(
         },
       );
     bodyPromise = body;
-    await withBudget(
-      body,
-      budgetMs,
-      declaration.title,
-      options.signal,
-      options.callerWaitAtMs,
-    );
+    const bodyBeganMs = monotonicNowMs();
+    try {
+      await withBudget(
+        body,
+        budgetMs,
+        declaration.title,
+        options.signal,
+        options.callerWaitAtMs,
+      );
+    } finally {
+      timing.bodyMs = monotonicNowMs() - bodyBeganMs;
+    }
   } catch (error) {
     failureError = error;
     // The caller deadline stops the wait, not the work: whatever is still in
@@ -1111,6 +1237,7 @@ async function runOne(
               Math.max(0, Math.floor((options.callerWaitAtMs ?? 0) - monotonicNowMs())),
             );
       const deadline = Date.now() + stopRemainingMs;
+      const drainBeganMs = monotonicNowMs();
       while (
         !bodySettled &&
         Date.now() < deadline &&
@@ -1119,6 +1246,7 @@ async function runOne(
       ) {
         await delay(Math.min(50, Math.max(deadline - Date.now(), 1)));
       }
+      timing.drainMs = monotonicNowMs() - drainBeganMs;
       if (!bodySettled) {
         failure = { ...failure, bodyStillRunning: true };
       }
@@ -1163,7 +1291,9 @@ async function runOne(
       collectionError =
         error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     }
+    const teardownBeganMs = monotonicNowMs();
     const teardownResult = await boundedTeardown(fixture, options);
+    timing.teardownMs = monotonicNowMs() - teardownBeganMs;
     if (isDeferredTeardown(teardownResult)) {
       deferredTeardown = teardownResult.teardown;
     } else {
@@ -1293,6 +1423,7 @@ async function runOne(
     file: declaration.file,
     status,
     durationMs: Date.now() - began,
+    ...(Object.keys(timing).length === 0 ? {} : { timing }),
     ...(failure === undefined ? {} : { failure }),
     ...(cleanup === undefined ? {} : { cleanup }),
     ...(sessionFacts === undefined ? {} : { session: sessionFacts }),

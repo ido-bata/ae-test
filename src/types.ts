@@ -310,6 +310,18 @@ export type TestResultExtras = {
    * an earlier one) caused. Absent on ordinary results.
    */
   readonly continuation?: ContinuationDecision;
+  /**
+   * Per-phase wall times on the monotonic clock (issue #201): session
+   * launch, the bounded body wait, the post-timeout settle drain, and the
+   * teardown wait. Each is absent when its phase never ran; `durationMs`
+   * on the result remains the whole-test total.
+   */
+  readonly timing?: {
+    readonly launchMs?: number;
+    readonly bodyMs?: number;
+    readonly drainMs?: number;
+    readonly teardownMs?: number;
+  };
 };
 
 /** A project fixture this test resolved, and the bytes it had when it did. */

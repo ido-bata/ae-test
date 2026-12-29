@@ -364,6 +364,35 @@ test("attaches", async ({ fixture }) => {
   });
 });
 
+describe("one-shot bounds (issue #201)", () => {
+  it("bounds a spec file whose import never settles", async () => {
+    const file = writeSpec("hung.spec.ts", `await new Promise(() => {});\n`);
+    const summary = await run(options(file, { specLoadTimeoutMs: 100 }));
+    expect(summary.results).toHaveLength(1);
+    expect(summary.results[0]).toMatchObject({
+      status: "failed",
+      failure: { name: "SpecLoadTimeoutError", phase: "load" },
+    });
+    expect(summary.results[0]?.failure?.message).toMatch(/did not finish loading/);
+    expect(exitCodeFor(summary)).toBe(1);
+  });
+
+  it("records launch, body and teardown times separately on a normal run", async () => {
+    const file = writeSpec(
+      "timed.spec.ts",
+      `test("clocked", async ({ ae }) => { await ae.version(); });\n`,
+    );
+    const summary = await run(options(file));
+    const result = summary.results[0];
+    expect(result?.status).toBe("passed");
+    expect(typeof result?.timing?.launchMs).toBe("number");
+    expect(typeof result?.timing?.bodyMs).toBe("number");
+    expect(typeof result?.timing?.teardownMs).toBe("number");
+    // A clean body never enters the settle drain.
+    expect(result?.timing?.drainMs).toBeUndefined();
+  });
+});
+
 describe("registry", () => {
   it("reports a declaration with no function as that file's load failure", async () => {
     const file = join(specsDir, "bad.spec.ts");

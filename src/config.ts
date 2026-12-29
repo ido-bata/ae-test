@@ -51,6 +51,7 @@ export type AeTestConfig = {
   readonly resultsDir?: string;
   readonly baselineDir?: string;
   readonly timeoutMs?: number;
+  readonly specLoadTimeoutMs?: number;
   readonly grep?: string;
   readonly capabilities?: readonly string[];
   /**
@@ -115,6 +116,7 @@ const KNOWN_KEYS = new Set([
   "resultsDir",
   "baselineDir",
   "timeoutMs",
+  "specLoadTimeoutMs",
   "grep",
   "capabilities",
   "host",
@@ -163,6 +165,19 @@ function validateConfig(raw: unknown, path: string): AeTestConfig {
       throw new ConfigError(`config ${path}: "timeoutMs" must be a positive number`);
     }
     config.timeoutMs = record.timeoutMs;
+  }
+
+  if (record.specLoadTimeoutMs !== undefined) {
+    if (
+      typeof record.specLoadTimeoutMs !== "number" ||
+      !Number.isFinite(record.specLoadTimeoutMs) ||
+      record.specLoadTimeoutMs <= 0
+    ) {
+      throw new ConfigError(
+        `config ${path}: "specLoadTimeoutMs" must be a positive number`,
+      );
+    }
+    config.specLoadTimeoutMs = record.specLoadTimeoutMs;
   }
 
   if (record.host !== undefined) {
