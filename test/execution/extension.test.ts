@@ -19,16 +19,16 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import type { AfterEffects } from "@ido-bata/ae-a8n";
+import { AfterEffects, UnsavedChangesError } from "@ido-bata/ae-a8n";
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { TestFixture } from "../../dist/index.js";
+import { clearRegistry, expect as expectAeTest, registeredTests, TestFixture, type TestContext } from "../../dist/index.js";
 
 const PROJECT_ROOT = resolve(import.meta.dirname, "..", "..");
 const EXTENSION = join(PROJECT_ROOT, "test", "fixtures", "host-extension.ts");
@@ -162,3 +162,137 @@ describe(
     });
   },
 );
+
+describe("packaged disposable-project extension", () => {
+  let scratch: string;
+  let hostScript: string;
+
+  beforeAll(() => {
+    const runs = join(PROJECT_ROOT, ".tmp", "runs");
+    mkdirSync(runs, { recursive: true });
+    scratch = mkdtempSync(join(runs, "ae-test-disposable-"));
+    hostScript = join(scratch, "disposable-host.jsx");
+    const output = execFileSync(process.execPath, [
+      AE_A8N_CLI, "extension", "build",
+      "--extension", join(PROJECT_ROOT, "examples", "real-host", "disposable-extension.mjs"),
+      "--out", hostScript,
+    ], { encoding: "utf-8" });
+    expect(JSON.parse(output)).toMatchObject({
+      methods: ["aetest.createDisposable", "aetest.checkWidth"],
+      es3Validated: true,
+    });
+  });
+
+  afterAll(() => {
+    clearRegistry();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  async function fixture(revisionStep = 1, canSave = true) {
+    const transport = new FakeAfterEffectsTransport();
+    const sessionRoot = mkdtempSync(join(scratch, "session-"));
+    const ae = await AfterEffects.launch({ transport, sessionRoot, hostScript });
+    const project = transport.app.project;
+    project.close(0);
+    type ProjectFile = NonNullable<typeof project.file>;
+    const save = vi.fn((file: ProjectFile) => {
+      writeFileSync(file.fsName, "fake fixture", { flag: "wx" });
+      project.file = file;
+      project.dirty = false;
+    });
+    Object.defineProperties(project, {
+      revision: { get: () => 1 + project.numItems * revisionStep },
+      save: { value: canSave ? save : undefined },
+    });
+    const folder = mkdtempSync(join(sessionRoot, "ae-test-"));
+    return { ae, transport, project, save, sessionRoot, folder, path: join(folder, "fixture.aep") };
+  }
+
+  it("saves one comp, recovers from the expected script error and closes without discard", async () => {
+    const { ae, transport, save, sessionRoot } = await fixture();
+    const spec = join(scratch, "disposable.spec.mjs");
+    copyFileSync(join(PROJECT_ROOT, "examples", "real-host", "disposable.spec.mjs"), spec);
+    clearRegistry();
+    try {
+      await import(pathToFileURL(spec).href);
+      const declarations = registeredTests();
+      expect(declarations).toHaveLength(1);
+      const [declaration] = declarations;
+      if (declaration === undefined) throw new Error("Disposable example did not register");
+
+      await declaration.fn({
+        ae,
+        testInfo: { id: declaration.id, title: declaration.title, file: spec, outputDir: sessionRoot },
+        expect: expectAeTest,
+      } as TestContext);
+
+      const project = await ae.project();
+      const { file, itemCount } = await project.info();
+      expect(itemCount).toBe(1);
+      if (file === null) throw new Error("Disposable example did not save the project");
+      expect(realpathSync(file)).toMatch(/[\\/]ae-test-[A-Za-z0-9]{6}[\\/]fixture\.aep$/);
+      expect(readFileSync(file, "utf-8")).toBe("fake fixture");
+      expect(await project.state()).toMatchObject({ dirty: false, itemCount: 1 });
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(transport.app.quitCount).toBe(0);
+    } finally {
+      clearRegistry();
+    }
+    await expect(ae.close({ unsavedChanges: "refuse" })).resolves.toMatchObject({ quit: true });
+    expect(transport.closed).toBe(true);
+  });
+
+  it("does not save a preexisting dirty project", async () => {
+    const { ae, project, save, folder, path, transport } = await fixture();
+    project.dirty = true;
+    await expect(ae.call("aetest.createDisposable", { folder })).rejects.toThrow("fresh, clean, untitled project");
+    expect(project.numItems).toBe(0);
+    expect(project.dirty).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+    expect(existsSync(path)).toBe(false);
+    await expect(ae.close({ unsavedChanges: "refuse" })).rejects.toBeInstanceOf(UnsavedChangesError);
+    expect(transport.app.quitCount).toBe(0);
+  });
+
+  it("does not edit an untitled project when Project.save is unavailable", async () => {
+    const { ae, project, folder, path } = await fixture(1, false);
+    await expect(ae.call("aetest.createDisposable", { folder })).rejects.toThrow("requires Project.save");
+    expect(project.numItems).toBe(0);
+    expect(project.dirty).toBe(false);
+    expect(existsSync(path)).toBe(false);
+    await expect(ae.close({ unsavedChanges: "refuse" })).resolves.toMatchObject({ quit: true });
+  });
+
+  it.each(["file", "directory"])("leaves a preexisting destination %s untouched", async (kind) => {
+    const { ae, project, save, folder, path } = await fixture();
+    if (kind === "file") writeFileSync(path, "existing");
+    else mkdirSync(path);
+    await expect(ae.call("aetest.createDisposable", { folder })).rejects.toThrow("destination is missing, aliased, or occupied");
+    expect(project.numItems).toBe(0);
+    expect(save).not.toHaveBeenCalled();
+    if (kind === "file") expect(readFileSync(path, "utf-8")).toBe("existing");
+    else expect(existsSync(path)).toBe(true);
+    await expect(ae.close({ unsavedChanges: "refuse" })).resolves.toMatchObject({ quit: true });
+  });
+
+  it("does not save if adding the comp changes more than the expected revision", async () => {
+    const { ae, project, save, folder, path, transport } = await fixture(2);
+    await expect(ae.call("aetest.createDisposable", { folder })).rejects.toThrow("changed before save");
+    expect(project.dirty).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+    expect(existsSync(path)).toBe(false);
+    await expect(ae.close({ unsavedChanges: "refuse" })).rejects.toBeInstanceOf(UnsavedChangesError);
+    expect(transport.app.quitCount).toBe(0);
+  });
+
+  it("does not save or discard a subsequent edit during close", async () => {
+    const { ae, save, folder, transport } = await fixture();
+    await ae.call("aetest.createDisposable", { folder });
+    const project = await ae.project();
+    await project.createComp({ name: "Later edit", width: 80, height: 80, duration: 1, frameRate: 30 });
+    await expect(ae.close({ unsavedChanges: "refuse" })).rejects.toBeInstanceOf(UnsavedChangesError);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(transport.app.project.dirty).toBe(true);
+    expect(transport.app.quitCount).toBe(0);
+  });
+});

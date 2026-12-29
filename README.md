@@ -186,13 +186,11 @@ Use **match names** (`ADBE Gaussian Blur 2`, `ADBE Gaussian Blur 2-0001`), not
 display names: display names are localised. ae-a8n's skill and README cover
 the After Effects side ([ae-a8n](https://www.npmjs.com/package/@ido-bata/ae-a8n)).
 
-**Sessions.** Every test launches After Effects and quits it, so a test pays
-a launch (seconds warm; a cold launch has taken up to 171 s). Tests run one
-at a time. ae-test only runs against an After Effects it started: if one is
-already running, the first test fails at launch with `HostNotOwnedError`,
-the rest are `blocked`, and that After Effects is not touched. At the end of a test its edits are discarded —
-nothing is ever saved, so fixtures are not modified (checked on the real
-host).
+**Sessions.** Tests run one at a time. An unqualified real-host route is
+refused before launch, and ae-test does not operate on an After Effects
+session it did not start. Teardown discards edits only on the in-process
+fake route. A real session refuses to quit with unsaved changes, and
+a quit acknowledgement alone does not prove closure.
 
 **Results.** `passed`, `failed`, `timed-out`, `interrupted`, `skipped`, or
 `blocked`. A test whose After Effects did not quit is not reported as
