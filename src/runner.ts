@@ -412,24 +412,22 @@ async function loadSpecsIsolated(
     setDeclaringFile(absolute);
     // The tighter of the per-file bound and the run's caller deadline:
     // loading is part of the caller's wait, not a phase the deadline
-    // resets for.
+    // resets for. An already-expired caller deadline is different: the
+    // run is judged at the launch boundary (RunDeadlineError), so specs
+    // still load — bounded by the per-file timeout alone — or a fast
+    // import would be misreported as a load failure.
     const callerRemainingMs =
       bounds.callerWaitAtMs === undefined
         ? Number.POSITIVE_INFINITY
         : bounds.callerWaitAtMs - monotonicNowMs();
-    const boundMs = Math.min(bounds.timeoutMs, callerRemainingMs);
+    const boundMs =
+      callerRemainingMs > 0
+        ? Math.min(bounds.timeoutMs, callerRemainingMs)
+        : bounds.timeoutMs;
     if (boundMs <= 0) {
       errors.push({
         file: absolute,
-        error:
-          callerRemainingMs <= 0
-            ? Object.assign(
-                new Error(
-                  `spec file ${projectRelative(absolute)} was not loaded: the run's caller deadline expired before its import began`,
-                ),
-                { name: "SpecLoadTimeoutError" },
-              )
-            : new SpecLoadTimeoutError(projectRelative(absolute), boundMs),
+        error: new SpecLoadTimeoutError(projectRelative(absolute), boundMs),
       });
       continue;
     }

@@ -540,10 +540,14 @@ async function main(): Promise<number> {
           exitGraceMs,
           deadline.recoveryDeadlineMs - monotonicNowMs() + exitGraceMs,
         );
-  armExitWatchdog(watchdogDelayMs);
   // 130 is the conventional "killed by SIGINT" status; the report already
-  // records which test was interrupted and which were blocked.
-  return interrupt.signal.aborted ? 130 : exitCodeFor(summary);
+  // records which test was interrupted and which were blocked. An
+  // interrupted run legitimately leaves the in-flight body's own timers
+  // (a spec's `setTimeout` cannot be cancelled) holding the loop open, so
+  // the watchdog keeps reporting them but must not relabel the exit.
+  const exitCode = interrupt.signal.aborted ? 130 : exitCodeFor(summary);
+  armExitWatchdog(watchdogDelayMs, exitCode === 0 ? 1 : exitCode);
+  return exitCode;
 }
 
 /**
@@ -556,7 +560,7 @@ async function main(): Promise<number> {
  * abandonment: the active resources are reported first, and the exit code
  * stays non-zero.
  */
-function armExitWatchdog(delayMs: number): void {
+function armExitWatchdog(delayMs: number, exitCode: number): void {
   const timer = setTimeout(() => {
     const lingering = lingeringResourceNames(timer);
     process.stderr.write(
@@ -566,7 +570,7 @@ function armExitWatchdog(delayMs: number): void {
           : `; active resources: ${lingering.join(", ")}`) +
         "\n",
     );
-    process.exit(1);
+    process.exit(exitCode);
   }, delayMs);
   timer.unref();
 }
