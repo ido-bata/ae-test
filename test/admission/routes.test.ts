@@ -7,7 +7,7 @@
  * host is in-process, so no real After Effects is involved.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -20,6 +20,7 @@ import {
   admitRoute,
   clearRegistry,
   loadRouteRecord,
+  monotonicNowMs,
   parseRouteRecord,
   RouteAdmissionError,
   RouteGate,
@@ -66,6 +67,12 @@ test("passes", async ({ ae }) => {
   expect(1).toBe(1);
 });
 `;
+
+class UnverifiedGate extends RouteGate {
+  override closureResidual() {
+    return "unknown" as const;
+  }
+}
 
 function options(file: string, overrides: Partial<RunOptions> = {}): RunOptions {
   return {
@@ -294,17 +301,52 @@ describe("run() admission", () => {
   });
 
   it("does not release a durable claim on quit acknowledgement alone", async () => {
-    class UnverifiedGate extends RouteGate {
-      override closureResidual() {
-        return "unknown" as const;
-      }
-    }
     const gate = new UnverifiedGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
     const first = await run(options(writeSpec("ack.spec.ts", PASSING_SPEC), { routeGate: gate }));
     expect(first.results[0]?.cleanup).toMatchObject({ status: "failed", name: "ClosureUnverified" });
     expect(first.results[0]?.timing?.reclaimedAtMs).toBeUndefined();
     clearRegistry();
     const second = await run(options(writeSpec("retry.spec.ts", PASSING_SPEC)));
+    expect(second.results[0]?.failure?.admission?.route).toBe(ROUTE_RUNNER_FAKE_HOST);
+  });
+
+  it("retains the deferred claim on a quit acknowledgement without verified closure", async () => {
+    let finishClose!: () => void;
+    const closeAllowed = new Promise<void>((resolvePromise) => { finishClose = resolvePromise; });
+    class DelayedCloseTransport extends FakeAfterEffectsTransport {
+      override async close(): Promise<void> {
+        await closeAllowed;
+        await super.close();
+      }
+    }
+    const transport = new DelayedCloseTransport();
+    const routeGate = new UnverifiedGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
+    const now = monotonicNowMs();
+    const first = await run(options(writeSpec("deferred-ack.spec.ts", PASSING_SPEC), {
+      transport,
+      routeGate,
+      deadline: { callerDeadlineMs: now + 800, stopDeadlineMs: now + 2_000, recoveryDeadlineMs: now + 3_500 },
+    }));
+    finishClose();
+    const result = first.results[0];
+    expect(result?.failure?.recovery).toMatchObject({ pending: true, reentry: "blocked" });
+    expect(result?.timing?.reclaimedAtMs).toBeUndefined();
+    const recoveryPath = join(dir, "results", result?.id.replace(/[^a-zA-Z0-9._-]+/g, "-") ?? "", "recovery.json");
+    const claimsDir = join(dir, "claims", ROUTE_RUNNER_FAKE_HOST);
+    await vi.waitFor(() => {
+      expect(JSON.parse(readFileSync(recoveryPath, "utf-8"))).toMatchObject({
+        outcome: "unrecovered",
+        cleanup: { status: "failed", name: "ClosureUnverified" },
+      });
+      const claims = readdirSync(claimsDir);
+      expect(claims).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(claimsDir, claims[0] ?? ""), "utf-8"))).toMatchObject({
+        phase: "recovery", outcome: "unreconciled",
+      });
+    });
+    expect(transport.closed).toBe(true);
+    clearRegistry();
+    const second = await run(options(writeSpec("deferred-retry.spec.ts", PASSING_SPEC)));
     expect(second.results[0]?.failure?.admission?.route).toBe(ROUTE_RUNNER_FAKE_HOST);
   });
 

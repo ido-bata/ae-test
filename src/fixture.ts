@@ -438,10 +438,10 @@ export class TestFixture {
   }
 
   /**
-   * Always closes the session, even after a failure, and says how that went.
+   * Attempts to close the session even after a failure.
    *
-   * The edits being discarded are this test's own, in an AE this run started
-   * (`session()` refuses anything else), so discarding them is explicit here.
+   * Only the in-process fake route discards edits. A real session refuses
+   * unsaved changes, and a quit acknowledgement does not prove closure.
    * A failure is returned rather than thrown: it must not replace the reason a
    * test failed, and it must not be lost when the test passed either — an AE
    * that did not quit is the next test's problem.

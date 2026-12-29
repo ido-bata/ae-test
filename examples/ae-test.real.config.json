@@ -1,5 +1,5 @@
 {
-  "specs": ["real-host/**/*.spec.mjs"],
+  "specs": ["real-host/smoke.spec.mjs"],
   "host": "real",
   "resultsDir": ".ae-test-results/real",
   "baselineDir": "__snapshots__/real",

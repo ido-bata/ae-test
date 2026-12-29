@@ -1,7 +1,7 @@
 # Consumer example
 
-A minimal `@ido-bata/ae-test` project. Everything here works against the
-fake host with no After Effects installed.
+A minimal `@ido-bata/ae-test` project. The default examples run against
+the fake host without After Effects. The real-host examples are separate.
 
 ## Try it
 
@@ -22,85 +22,53 @@ the `fixtures/` projects directory, so bare `ae-test` needs no flags.
 Baselines land in `__snapshots__/fake-in-process/` (commit them); results
 land in `.ae-test-results/` (do not commit).
 
-`fixtures/fixture.aep` is a placeholder for the fake host — the fake never
-reads project bytes, and the real-host spec below needs no `.aep` at all.
+`fixtures/fixture.aep` is a placeholder for the fake host; the fake never
+reads its project bytes.
 
-## Real After Effects
+## Real After Effects — disposable project
 
-`ae-test.real.config.json` and `real-host/smoke.spec.mjs` are the real-host
-lane: one smoke test that builds a disposable comp at run time, applies a
-built-in effect, writes and reads back a parameter by match name, renders
-the frame before and after, and asserts the pixels actually differ plus a
-snapshot. It is deliberately outside `specs/` so the fake suite never picks
-it up — a fake-only example must not stand in for real-AE acceptance. The
-config file is not named `ae-test.config.json`, so it is only used when
-passed explicitly via `--config` (which `npm run test:real` does).
+`ae-test.disposable.config.json` selects only `real-host/disposable.spec.mjs`.
+The spec starts from a fresh, empty, untitled project in an owned session.
+A static ae-a8n extension creates one composition and saves it to
+`fixture.aep` inside a newly created directory under the test's output
+directory. The spec checks the saved file, clean project, and composition
+through the public API and filesystem. It also checks that a deliberate
+width-validation error is followed by a successful call.
 
-### No fixture file needed
+**Native execution is blocked until the real-host route is qualified.**
+The route must isolate both the AE project and a private, dedicated output
+namespace on the host, with no other writers. A generated directory name,
+the project's `owned` status, and the extension's checks do not establish
+that isolation. Do not run against a user project or a shared output
+directory, or change permissions, close user AE, or bypass admission to
+make this example run.
 
-The spec creates its own fixture: `ae.project()` returns the untitled
-project After Effects launched with, `createComp` adds comp `Main`, and
-`addTextLayer` adds a text layer — text gives the blur high-contrast edges,
-so a parameter that reaches the pixels cannot pass as a no-op the way it
-could on a uniform solid. Nothing is saved; teardown discards the untitled
-project (`session.close({ unsavedChanges: "discard" })`), so the run leaves
-no `.aep` and no project state behind. Automating this far was possible
-because ae-a8n exposes `project()` / `createComp` / `addTextLayer`; what it
-does not expose is `project.save`, which is why no `.aep` fixture is
-required at all.
-
-The only unavoidable human work is After Effects' own consent: first-launch
-dialogs, the scripting file/network permission, and the script-trust
-approval described below.
-
-### Prerequisites
-
-- After Effects installed and **not running** when the suite starts —
-  ae-test refuses a host it did not launch. If you used After Effects
-  beforehand (e.g. to look at a project), **quit it completely** before
-  running the test; a merely-closed project window is not enough, the
-  process itself must be gone.
-- Edit `installDir` in `ae-test.real.config.json` to the installation to use
-  (e.g. `/Applications/Adobe After Effects 2026` vs `… 2027`).
-- **Settings → Scripting & Expressions → Allow Scripts to Write Files and
-  Access Network** enabled.
-- On AE 26.5+, script-trust approval for the scripts ae-a8n stages — the
-  first run may show a modal that must be approved once per location.
-
-### Run
+The static build requires no AE. On a separately qualified route, point
+`installDir` and `resultsDir` at the admitted installation and dedicated
+output namespace before running the explicit config.
 
 ```bash
-npm run test:real -- --update-snapshots   # record baselines once
-npm run test:real                          # compare
+npx ae-a8n extension build \
+  --extension real-host/disposable-extension.mjs \
+  --out real-host/disposable-host.jsx
+# Only after route qualification:
+npx ae-test --config ae-test.disposable.config.json
 ```
 
-A cold launch can take minutes; the per-test budget covers the test body,
-not the launch.
+The runner owns teardown. It refuses to quit if the project becomes
+dirty after saving. The saved project, report, and trace are run artifacts.
+The project assertions are not independent closure evidence: even
+`quit: true` does not release a real-host claim without independent
+verification. This example has been exercised against a fake host model
+only, not native AE.
 
-### Evidence and diagnosis
+## Real After Effects — render smoke
 
-Each run writes `.ae-test-results/real/`:
-
-- `report.json` — per-test status, `session` facts (`transport` is
-  `"script-invocation"` on the real lane, plus uid/asid, AE `version`/`build`,
-  and fixture SHA-256s for any `fixture.project` files a test resolved),
-  `failure.phase`/`lastOperations`, and `cleanup`.
-- `<test id>/trace.jsonl` — every host operation, in order; the last lines
-  name where a failure stopped.
-- `<test id>/` renders — the PNGs the assertions compared.
-- `__snapshots__/real/<environment>/` — committed baselines (commit them);
-  `.ae-test-results/` stays uncommitted.
-
-When a real run fails, read in this order: `report.json` →
-`failure.ownership` (was the AE refused as not ours?), `failure.phase`
-(`launch` vs `body` vs `cleanup`), `lastOperations` and the tail of that
-test's `trace.jsonl`, then `cleanup` (did After Effects actually quit?). A
-`HostNotOwnedError` means an AE was already running — quit it and rerun; it
-is not a test failure.
-
-A fake-host green proves the harness works; only a real-host run is
-evidence about After Effects. See the repository's `docs/verification.md`
-for what each evidence level means.
+`ae-test.real.config.json` selects only `real-host/smoke.spec.mjs`. It
+shows how to compare renders around a built-in effect and parameter edit.
+It intentionally leaves the project unsaved, so it is **not viable for
+native cleanup acceptance**: real-host teardown refuses to discard those
+edits. Use the disposable-project example for that scenario.
 
 ## Real After Effects — panel lane
 
@@ -113,6 +81,9 @@ resized and restored through `ae.panel()`. GUI baselines live in a `gui/`
 subdirectory so they can never collide with render baselines.
 
 ### Setup
+
+The same route qualification requirement applies. The commands below
+are not authorization to launch a host or activate a window.
 
 ```bash
 # Build the host script that declares the fixture's extension methods:

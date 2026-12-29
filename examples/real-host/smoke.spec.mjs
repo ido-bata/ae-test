@@ -1,10 +1,7 @@
 import { test } from "@ido-bata/ae-test";
 
-// Real-After-Effects smoke spec. Not part of the fake-host suite: run it with
-//   ae-test --config ae-test.real.config.json
-// which selects this directory, "host": "real", and your installDir. It needs
-// no .aep fixture — the spec builds a disposable comp at run time (see
-// README.md "Real After Effects").
+// Render smoke example, not a native cleanup acceptance case. The spec
+// leaves an unsaved edit; real-host teardown refuses to discard it.
 //
 // "ADBE Gaussian Blur 2" is a built-in effect's match name (locale-independent).
 // If your After Effects version names it differently, list candidates with
@@ -21,7 +18,7 @@ test("Gaussian Blur changes a real render", async ({ ae, expect, expectFrame }) 
   // high-contrast edges, so a parameter that reaches the pixels cannot pass
   // as a no-op the way it could on a uniform solid. Font, colour, size and
   // position are set explicitly so the fixture does not depend on AE
-  // defaults. The untitled project is never saved; teardown discards it.
+  // defaults. The untitled project is never saved, so native cleanup refuses.
   const project = await ae.project();
   const comp = await project.createComp({
     name: "Main",

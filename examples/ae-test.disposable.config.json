@@ -1,0 +1,8 @@
+{
+  "specs": ["real-host/disposable.spec.mjs"],
+  "host": "real",
+  "hostScript": "real-host/disposable-host.jsx",
+  "resultsDir": ".ae-test-results/disposable",
+  "projectsDir": ".",
+  "installDir": "/Applications/Adobe After Effects 2026"
+}
