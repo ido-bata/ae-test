@@ -111,6 +111,14 @@ breaking change として扱う。
 - spec file の import/登録失敗はその file の `failed` result（`failure.phase: "load"`）になり、他の file の実行は続く。
 - `TestResult.status` の `"interrupted"` と `TestFailure.phase` の `"load"` は 0.2.0-beta.2 で追加された。`"blocked"` は host 状態不明に加えて run 中断による未実行も含む。
 
+## 単発処理の計測
+
+`TestResult.timing.bodySettledAtMs` は本体の成功または例外が確定した時刻で、待機を打ち切った時刻ではない。`reclaimedAtMs` は teardown が終了を確認し、通常の予約解放処理を終えた時刻。どちらも同じマシンの `process.hrtime.bigint()` をミリ秒に直した値で、未確認なら省略する。保留中の回収は `recovery.json` で確認する。実機では quit の応答だけでは回収とせず、独立確認がなければ `ClosureUnverified` として予約を保持する。Mac の実機経路は台帳だけでは有効化できない。
+
+`node scripts/oneshot-measure.mjs --runs 10 --run-bound 5000` はビルド済み CLI と fake host の単発試行専用。実行ごとに新しい CLI を使い、10 回連続で除外なし。処理確定から回収、回収から終了、最終レポートの初回観測から終了を分ける。終了が速くレポートを観測できなければその区間は欠測で、ゼロとはしない。各分布には標本数、中央値、最近順位法の p95、最大値を含む。全試行を分母に、完結、回収、拒否、期限超過を別集計する。手動介入は外部観測が必要で、計測器だけでは `null`。失敗時の記録と未解決の予約は `.tmp/runs` に残る。
+
+fake の目標は全件完結・回収、起動と teardown は各 1 秒以内、全体 5 秒以内。1 秒の監視待ちの残留を識別するため、回収後の終了は 500 ms 以内を目安にする。実機は未認定で、この値を転用しない。[過去の観測](verification.md)の通常時 21.7〜38.3 秒と cold 時の 180 秒超過を基に、資格成立後の初回は cold 3 件と通常 10 件を別集計し、完結の目標をそれぞれ 180 秒、60 秒とする。各群とも全件回収、手動介入ゼロを要求する。拒否・中断を除かず、少数の試行から一般の成功率を推定しない。安全上の停止条件が成立したら以後は実行せず、未実施数を明示する。
+
 ## Host provenance と証拠分類
 
 `report.json` / `conformance.json` は session の provenance（transport kind、

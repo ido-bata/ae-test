@@ -1038,6 +1038,8 @@ async function runOne(
   const timing: {
     launchMs?: number;
     bodyMs?: number;
+    bodySettledAtMs?: number;
+    reclaimedAtMs?: number;
     drainMs?: number;
     teardownMs?: number;
   } = {};
@@ -1189,6 +1191,7 @@ async function runOne(
       .then(
         (value) => {
           bodySettled = true;
+          timing.bodySettledAtMs = monotonicNowMs();
           // Revoke at the earliest observable settle, not only in the
           // finally below: work the body already queued must not slip
           // through in the gap before the runner resumes.
@@ -1197,6 +1200,7 @@ async function runOne(
         },
         (error: unknown) => {
           bodySettled = true;
+          timing.bodySettledAtMs = monotonicNowMs();
           fixture.revoke();
           throw error;
         },
@@ -1353,6 +1357,7 @@ async function runOne(
       // The run's need for recovery is determined: teardown verified the
       // session closed, so this generation's ownership claim is released.
       fixture.releasePendingRecovery();
+      if (cleanup.quit) timing.reclaimedAtMs = monotonicNowMs();
     } else if (fixture.pendingRecoveryClaim !== undefined) {
       // A claim is still held only when launch resolved and something
       // after it failed without deferred recovery — teardown failed,
@@ -1450,7 +1455,7 @@ async function runOne(
     file: declaration.file,
     status,
     durationMs: Date.now() - began,
-    ...(Object.keys(timing).length === 0 ? {} : { timing }),
+    ...(Object.keys(timing).length === 0 ? {} : { timing: { ...timing } }),
     ...(failure === undefined ? {} : { failure }),
     ...(cleanup === undefined ? {} : { cleanup }),
     ...(sessionFacts === undefined ? {} : { session: sessionFacts }),
@@ -1707,7 +1712,7 @@ async function boundedTeardown(
   // predicts whether the close has real work: with no session it resolves
   // `undefined` within microtasks and there is nothing to defer.
   const hadSession = fixture.launchedSession() !== undefined;
-  const teardown = fixture.teardown();
+  const teardown = fixture.teardown(teardownMs);
   let timer: NodeJS.Timeout | undefined;
   let callerTimer: NodeJS.Timeout | undefined;
   const callerWaitMs = options.callerWaitAtMs;
@@ -1770,6 +1775,9 @@ function describeRecovery(
     readonly observedSession: AfterEffects | undefined;
   },
 ): FailureRecovery | undefined {
+  if (error instanceof RouteAdmissionError && !facts.launched) {
+    return { delivery: "not-sent", state: "not-required", reentry: "blocked" };
+  }
   if (!(error instanceof RunDeadlineError || error instanceof RunInterruptedError)) {
     return undefined;
   }

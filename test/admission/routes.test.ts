@@ -14,7 +14,7 @@ import { pathToFileURL } from "node:url";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
 import type { HostTransport } from "@ido-bata/ae-a8n";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   admitRoute,
@@ -38,6 +38,7 @@ let projectDir: string;
 beforeEach(() => {
   clearRegistry();
   dir = mkdtempSync(join(tmpdir(), "ae-test-routes-"));
+  vi.stubEnv("AE_TEST_PENDING_DIR", join(dir, "claims"));
   specsDir = join(dir, "specs");
   projectDir = join(dir, "projects");
   mkdirSync(specsDir, { recursive: true });
@@ -46,6 +47,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -184,6 +186,8 @@ describe("hardTimeout contract", () => {
     };
     const admission = admitRoute(record(candidate), "darwin", ROUTE_RUNNER_REAL_HOST);
     expect(admission.admit).toBe(true);
+    const gate = new RouteGate(record(candidate), "darwin");
+    expect(() => gate.admit(ROUTE_RUNNER_REAL_HOST)).toThrow(/no launch-bound local Mac executor/);
   });
 
   it("does not impose the contract on unqualified routes", () => {
@@ -245,6 +249,8 @@ describe("run() admission", () => {
     const spec = writeSpec("pass.spec.ts", PASSING_SPEC);
     const summary = await run(options(spec));
     expect(summary.results[0]?.status).toBe("passed");
+    const timing = summary.results[0]?.timing;
+    expect(timing?.reclaimedAtMs).toBeGreaterThanOrEqual(timing?.bodySettledAtMs ?? Infinity);
   });
 
   it("refuses the real-host route before launch and reports it as admission, not failure", async () => {
@@ -256,6 +262,9 @@ describe("run() admission", () => {
     expect(result?.status).toBe("failed");
     expect(result?.failure?.name).toBe("RouteAdmissionError");
     expect(result?.failure?.admission?.route).toBe(ROUTE_RUNNER_REAL_HOST);
+    expect(result?.failure?.recovery).toEqual({
+      delivery: "not-sent", state: "not-required", reentry: "blocked",
+    });
     expect(result?.failure?.phase).toBe("launch");
   });
 
@@ -282,6 +291,21 @@ describe("run() admission", () => {
     const summary = await run(options(spec, { transport: new OtherTransport() }));
     expect(summary.results[0]?.failure?.name).toBe("RouteAdmissionError");
     expect(summary.results[0]?.failure?.admission?.route).toBe("transport:unlisted-transport");
+  });
+
+  it("does not release a durable claim on quit acknowledgement alone", async () => {
+    class UnverifiedGate extends RouteGate {
+      override closureResidual() {
+        return "unknown" as const;
+      }
+    }
+    const gate = new UnverifiedGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
+    const first = await run(options(writeSpec("ack.spec.ts", PASSING_SPEC), { routeGate: gate }));
+    expect(first.results[0]?.cleanup).toMatchObject({ status: "failed", name: "ClosureUnverified" });
+    expect(first.results[0]?.timing?.reclaimedAtMs).toBeUndefined();
+    clearRegistry();
+    const second = await run(options(writeSpec("retry.spec.ts", PASSING_SPEC)));
+    expect(second.results[0]?.failure?.admission?.route).toBe(ROUTE_RUNNER_FAKE_HOST);
   });
 
   it("quarantines the run when a session closes with unverifiable residual", async () => {

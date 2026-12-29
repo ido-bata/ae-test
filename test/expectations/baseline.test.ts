@@ -163,8 +163,14 @@ describe("snapshot baselines", () => {
       launch() {
         return this.#inner.launch();
       }
-      invoke(entryScriptPath: string) {
-        return this.#inner.invoke(entryScriptPath);
+      async invoke(entryScriptPath: string) {
+        const project = this.#inner.app.project;
+        const comp = project.item(1);
+        const renders = comp?.renders.length;
+        const dirty = project.dirty;
+        await this.#inner.invoke(entryScriptPath);
+        // The frame render restores its temporary resolution setting but the fake keeps the dirty bit.
+        if (comp?.renders.length !== renders) project.dirty = dirty;
       }
       ownership() {
         return this.#inner.ownership();
@@ -174,9 +180,18 @@ describe("snapshot baselines", () => {
       }
     }
 
+    class DelegatingFakeGate extends RouteGate {
+      override closureResidual(routeId: string, quit: boolean | undefined) {
+        return super.closureResidual(
+          routeId === "transport:other-transport" ? "runner-fake-host" : routeId,
+          quit,
+        );
+      }
+    }
+
     // The delegating transport keeps the fake's in-process behaviour but has
     // its own kind, so admission needs a record that qualifies it.
-    const otherGate = new RouteGate({
+    const otherGate = new DelegatingFakeGate({
       version: 1,
       routes: [
         {
@@ -222,12 +237,8 @@ describe("snapshot baselines", () => {
     );
     expect(other.results[0]?.status).toBe("failed");
     expect(other.results[0]?.failure?.message).toContain("no snapshot baseline");
-
-    // The session's `quit: true` is self-report only — an unrecognized
-    // transport kind is not known to own no OS process, so the gate
-    // records the closure as unverifiable and quarantines. The operator
-    // reconciles with the closure evidence before the next run.
-    otherGate.reconcile("test transport delegates to the in-process fake; no OS process exists");
+    expect(other.results[0]?.cleanup).toEqual({ status: "ok", quit: true });
+    expect(otherGate.quarantined).toBeUndefined();
 
     // And updating under the other kind writes its own namespace.
     clearRegistry();
