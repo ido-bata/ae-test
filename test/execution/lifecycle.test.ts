@@ -8,8 +8,8 @@
  * disk) are exactly the ones a real After Effects hang would exercise.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,7 +50,8 @@ beforeEach(() => {
   resultsDir = mkdtempSync(join(tmpdir(), "ae-test-lifecycle-"));
   specsDir = mkdtempSync(join(tmpdir(), "ae-test-specs-"));
   projectDir = mkdtempSync(join(tmpdir(), "ae-test-projects-"));
-  pendingDir = mkdtempSync(join(tmpdir(), "ae-test-pending-"));
+  pendingDir = join(specsDir, "pending");
+  mkdirSync(pendingDir);
   savedPendingDir = process.env.AE_TEST_PENDING_DIR;
   process.env.AE_TEST_PENDING_DIR = pendingDir;
   extraDirs = [];
@@ -76,7 +77,7 @@ afterEach(() => {
   } else {
     process.env.AE_TEST_PENDING_DIR = savedPendingDir;
   }
-  for (const dir of [resultsDir, specsDir, projectDir, pendingDir, ...extraDirs]) {
+  for (const dir of [resultsDir, specsDir, projectDir, ...extraDirs]) {
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -551,15 +552,14 @@ test("second", async ({ ae }) => { await ae.version(); });
     );
 
     expect(transport.launches).toBe(0);
-    expect(summary.results[0]).toMatchObject({
+    expect(summary.results).toMatchObject([{
       status: "timed-out",
       failure: {
         name: "RunDeadlineError",
-        phase: "launch",
+        phase: "load",
         recovery: { delivery: "not-sent", state: "not-required", reentry: "blocked" },
       },
-    });
-    expect(summary.results[1]).toMatchObject({ status: "blocked" });
+    }]);
   });
 
   it("keeps the original short budget honest: normal work passes, unresolved work returns pending inside the deadline", async () => {
@@ -644,10 +644,14 @@ test("hangs", async ({ ae }) => {
       }),
     );
     expect(expiredTransport.launches).toBe(0);
-    expect(expiredSummary.results[0]).toMatchObject({
+    expect(expiredSummary.results).toMatchObject([{
       status: "timed-out",
-      failure: { name: "RunDeadlineError", phase: "launch" },
-    });
+      failure: {
+        name: "RunDeadlineError",
+        phase: "load",
+        recovery: { delivery: "not-sent", state: "not-required", reentry: "blocked" },
+      },
+    }]);
   });
 
   it("returns at the caller deadline and lets the tracker drain to the stop deadline", async () => {
@@ -1761,7 +1765,7 @@ test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => se
         "30000",
         spec,
       ],
-      { stdio: "ignore" },
+      { stdio: "ignore", env: { ...process.env, VITEST: "1", AE_TEST_PENDING_DIR: pendingDir } },
     );
     children.push(child);
     return child;
@@ -1861,6 +1865,8 @@ test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => se
   function spawnCli(
     spec: string,
     env: Record<string, string> = {},
+    stderr: "pipe" | number = "pipe",
+    output = resultsDir,
   ): ChildProcess {
     const child = spawn(
       process.execPath,
@@ -1868,7 +1874,7 @@ test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => se
         CLI,
         "--fake-host",
         "--results-dir",
-        resultsDir,
+        output,
         "--projects-dir",
         projectDir,
         "--timeout",
@@ -1876,8 +1882,8 @@ test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => se
         spec,
       ],
       {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, ...env },
+        stdio: ["ignore", "pipe", stderr],
+        env: { ...process.env, ...env, VITEST: "1", AE_TEST_PENDING_DIR: pendingDir },
       },
     );
     children.push(child);
@@ -1886,9 +1892,26 @@ test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => se
 
   function exited(child: ChildProcess) {
     return new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolvePromise) =>
-        child.once("exit", (code, signal) => resolvePromise({ code, signal })),
+      (resolvePromise, reject) => {
+        child.once("exit", (code, signal) => resolvePromise({ code, signal }));
+        child.once("error", reject);
+      },
     );
+  }
+
+  async function exitedWithin(child: ChildProcess, boundMs: number) {
+    let killedByTest = false;
+    const fallback = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        killedByTest = true;
+        child.kill("SIGKILL");
+      }
+    }, boundMs);
+    try {
+      return { ...await exited(child), killedByTest };
+    } finally {
+      clearTimeout(fallback);
+    }
   }
 
   it("interrupts a run that outlives the overall bound", async () => {
@@ -1919,27 +1942,102 @@ test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => se
       AE_TEST_OVERALL_TIMEOUT_MS: "1200",
       AE_TEST_OVERALL_KILL_GRACE_MS: "800",
     });
-    const began = Date.now();
-    const { signal } = await exited(child);
+    const began = monotonicNowMs();
+    const outcome = await exitedWithin(child, 6_000);
     // SIGINT cannot be handled while the loop is blocked; the escalation
     // tier is what ends this process.
-    expect(signal).toBe("SIGKILL");
-    expect(Date.now() - began).toBeLessThan(15_000);
+    expect(outcome).toEqual({ signal: "SIGKILL", code: null, killedByTest: false });
+    expect(monotonicNowMs() - began).toBeLessThan(6_000);
   }, 40_000);
 
-  it("SIGKILLs a test body that blocks the loop synchronously", async () => {
+  it.each(["normal", "read-only", "blocked"] as const)("SIGKILLs a blocked test body with %s stderr", async (stderrMode) => {
+    const bodyStarted = join(specsDir, "body-started");
+    const writesStarted = join(specsDir, "writes-started");
+    const writesFinished = join(specsDir, "writes-finished");
     const spec = writeSpec(
       "overall-body-sync.spec.ts",
-      `test("blocks forever", async () => { while (true) {} });\n`,
+      `import { writeFileSync, writeSync } from "node:fs";
+test("finishes first", async () => {});
+test("blocks forever", async () => {
+  writeFileSync(${JSON.stringify(bodyStarted)}, "");
+  ${stderrMode === "blocked" ? `const chunk = Buffer.alloc(4096);
+  writeSync(2, chunk);
+  writeFileSync(${JSON.stringify(writesStarted)}, "");
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (let written = 0; written < 4096;) {
+    try {
+      writeSync(2, chunk);
+      written += 1;
+    } catch (error) {
+      if (error.code === "EINTR") continue;
+      if (error.code !== "EAGAIN") throw error;
+      Atomics.wait(wait, 0, 0, 10);
+    }
+  }
+  writeFileSync(${JSON.stringify(writesFinished)}, "");` : ""}
+  while (true) {}
+});`,
     );
-    const child = spawnCli(spec, {
+    const stderrPath = join(specsDir, "stderr");
+    let stderr: "pipe" | number = "pipe";
+    if (stderrMode === "read-only") {
+      writeFileSync(stderrPath, "");
+      stderr = openSync(stderrPath, "r");
+    } else if (stderrMode === "blocked") {
+      execFileSync("mkfifo", [stderrPath], { timeout: 2_000 });
+      // Keep a reader open without draining it, even when the FIFO is full.
+      stderr = openSync(stderrPath, "r+");
+    }
+    const began = monotonicNowMs();
+    const externalBoundMs = 6_000;
+    let child: ChildProcess;
+    let outcome: Awaited<ReturnType<typeof exitedWithin>>;
+    try {
+      child = spawnCli(spec, {
+        AE_TEST_OVERALL_TIMEOUT_MS: "1200",
+        AE_TEST_OVERALL_KILL_GRACE_MS: "800",
+      }, stderr);
+      outcome = await exitedWithin(child, externalBoundMs);
+    } finally {
+      if (stderr !== "pipe") {
+        closeSync(stderr);
+      }
+    }
+    expect(outcome, outcome.code === null ? undefined : JSON.stringify(readReport())).toEqual({
+      signal: "SIGKILL",
+      code: null,
+      killedByTest: false,
+    });
+    expect(monotonicNowMs() - began).toBeLessThan(externalBoundMs);
+    expect(existsSync(bodyStarted)).toBe(true);
+    expect(existsSync(writesStarted)).toBe(stderrMode === "blocked");
+    expect(existsSync(writesFinished)).toBe(false);
+    expect(readReport()).toMatchObject({ partial: true, results: [{ status: "passed" }] });
+
+    const claims = join(pendingDir, "runner-fake-host");
+    const claimFiles = readdirSync(claims);
+    expect(claimFiles).toHaveLength(1);
+    const claimPath = join(claims, claimFiles[0]!);
+    const claim = readFileSync(claimPath, "utf-8");
+    expect(JSON.parse(claim)).toMatchObject({ phase: "run", pid: child.pid });
+
+    const nextBody = join(specsDir, "next-body");
+    const nextSpec = writeSpec("after-kill.spec.ts", `
+import { writeFileSync } from "node:fs";
+test("cannot acquire the retained claim", async () => { writeFileSync(${JSON.stringify(nextBody)}, ""); });`);
+    const nextOutput = join(resultsDir, "next");
+    const next = spawnCli(nextSpec, {
       AE_TEST_OVERALL_TIMEOUT_MS: "1200",
       AE_TEST_OVERALL_KILL_GRACE_MS: "800",
-    });
-    const began = Date.now();
-    const { signal } = await exited(child);
-    expect(signal).toBe("SIGKILL");
-    expect(Date.now() - began).toBeLessThan(15_000);
+    }, "pipe", nextOutput);
+    expect(await exitedWithin(next, externalBoundMs)).toEqual({ signal: null, code: 1, killedByTest: false });
+    const nextReport = JSON.parse(readFileSync(join(nextOutput, "report.json"), "utf-8")) as ReportSnapshot;
+    expect(nextReport.results).toMatchObject([{
+      failure: { name: "RouteAdmissionError", phase: "launch" },
+    }]);
+    expect(existsSync(nextBody)).toBe(false);
+    expect(readdirSync(claims)).toEqual(claimFiles);
+    expect(readFileSync(claimPath, "utf-8")).toBe(claim);
   }, 40_000);
 
   it("exits normally without the enforcer firing", async () => {
@@ -1988,7 +2086,7 @@ test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => se
         ])}, { stdio: "ignore" }).unref();
 setTimeout(() => process.exit(0), 2000);`,
       ],
-      { stdio: "ignore" },
+      { stdio: "ignore", env: { ...process.env, VITEST: "1", AE_TEST_PENDING_DIR: pendingDir } },
     );
     children.push(parent);
     const parentExit = new Promise<void>((resolvePromise) =>

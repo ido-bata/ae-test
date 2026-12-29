@@ -260,13 +260,14 @@ class RunInterruptedError extends Error {
 
 /** A caller or recovery deadline expired while the runner was waiting. */
 class RunDeadlineError extends Error {
-  readonly stage: "launch" | "body";
+  readonly stage: "load" | "launch" | "body";
   readonly deadline: "caller" | "recovery";
 
-  constructor(stage: "launch" | "body", deadline: "caller" | "recovery", message?: string) {
+  constructor(stage: "load" | "launch" | "body", deadline: "caller" | "recovery", message?: string) {
+    const activity = stage === "load" ? "spec import" : stage === "launch" ? "session launch" : "the test body";
     super(
       message ??
-        `the run ${deadline === "caller" ? "caller deadline" : "recovery deadline"} expired during ${stage === "launch" ? "session launch" : "the test body"}`,
+        `the run ${deadline} deadline expired during ${activity}`,
     );
     this.name = "RunDeadlineError";
     this.stage = stage;
@@ -410,8 +411,8 @@ type SpecLoadBounds = {
  *
  * Each import is bounded (issue #201): a spec whose top-level await never
  * settles used to stall the run before any test — and before the deadline
- * machinery, which only watches launch/body/drain/teardown — could engage.
- * On expiry the file becomes a load failure and the next file is tried.
+ * machinery could engage. A file timeout allows the next import; a caller
+ * deadline ends loading for the run.
  */
 async function loadSpecsIsolated(
   files: readonly string[],
@@ -420,35 +421,23 @@ async function loadSpecsIsolated(
   loadGeneration += 1;
   setLoadGeneration(loadGeneration);
   const errors: SpecLoadError[] = [];
-  // The first file is always attempted even when the caller's wait has
-  // already expired: its registration is what the run's expired-deadline
-  // classification (per-test RunDeadlineError) is computed from — without
-  // it the report would be silently empty instead of honestly typed. Every
-  // file after that is new work that cannot execute inside the deadline,
-  // so once one import has been attempted and the wait is spent, no
-  // further spec module starts importing.
-  let importAttempted = false;
   for (const file of files) {
     if (bounds.signal?.aborted === true) {
       break;
     }
     const absolute = resolve(file);
-    setDeclaringFile(absolute);
-    // Loading is part of the caller's wait: once the caller deadline has
-    // expired, no further spec module may even start importing — a slow
-    // import must not slip work past the deadline the run already reported
-    // against. Remaining files simply never enter this run.
     const callerRemainingMs =
       bounds.callerWaitAtMs === undefined
         ? Number.POSITIVE_INFINITY
         : bounds.callerWaitAtMs - monotonicNowMs();
-    if (callerRemainingMs <= 0 && importAttempted) {
+    if (callerRemainingMs <= 0) {
+      errors.push({
+        file: absolute,
+        error: new RunDeadlineError("load", "caller", "caller deadline expired before spec import"),
+      });
       break;
     }
-    const boundMs =
-      callerRemainingMs > 0
-        ? Math.min(bounds.timeoutMs, callerRemainingMs)
-        : bounds.timeoutMs;
+    const boundMs = Math.min(bounds.timeoutMs, callerRemainingMs);
     if (boundMs <= 0) {
       errors.push({
         file: absolute,
@@ -456,7 +445,8 @@ async function loadSpecsIsolated(
       });
       continue;
     }
-    importAttempted = true;
+    const callerBound = callerRemainingMs <= bounds.timeoutMs;
+    setDeclaringFile(absolute);
     const importing = specModuleContext.run(
       { generation: loadGeneration, file: absolute },
       () => import(`${pathToFileURL(absolute).href}?run=${loadGeneration}`),
@@ -488,6 +478,10 @@ async function loadSpecsIsolated(
       }
       if (outcome === "expired") {
         void importing.catch(() => {});
+        if (callerBound) {
+          errors.push({ file: absolute, error: new RunDeadlineError("load", "caller") });
+          break;
+        }
         errors.push({
           file: absolute,
           error: new SpecLoadTimeoutError(projectRelative(absolute), boundMs),
@@ -520,7 +514,7 @@ function specLoadResult({ file, error }: SpecLoadError, index: number): TestResu
     id: `${slug}#load-${index}`,
     title: relative,
     file: relative,
-    status: "failed",
+    status: error instanceof RunDeadlineError ? "timed-out" : "failed",
     durationMs: 0,
     artifacts: [],
     capabilities: [],
@@ -531,6 +525,9 @@ function specLoadResult({ file, error }: SpecLoadError, index: number): TestResu
       ...(error instanceof Error && error.stack !== undefined ? { stack: error.stack } : {}),
       lastOperations: [],
       phase: "load",
+      ...(error instanceof RunDeadlineError
+        ? { recovery: { delivery: "not-sent", state: "not-required", reentry: "blocked" } }
+        : {}),
     },
   };
 }
@@ -605,6 +602,7 @@ export async function runSuite(
         timeoutMs: options.specLoadTimeoutMs ?? DEFAULT_SPEC_LOAD_TIMEOUT_MS,
         callerWaitAtMs,
       });
+  const callerLoadExpired = loadErrors.some(({ error }) => error instanceof RunDeadlineError);
 
   const capabilityFilter = options.capabilityFilter;
   const declared = (fixed ? [fixed] : registeredTests()).filter(
@@ -678,9 +676,8 @@ export async function runSuite(
             arch: process.arch,
           });
     const deadlineExpired =
-      callerWaitAtMs !== undefined &&
-      results.length > 0 &&
-      monotonicNowMs() >= callerWaitAtMs;
+      callerLoadExpired ||
+      (callerWaitAtMs !== undefined && results.length > 0 && monotonicNowMs() >= callerWaitAtMs);
     const blockReason =
       envBlock ??
       continuationHalt?.reason ??
