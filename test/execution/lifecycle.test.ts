@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
+import { AfterEffectsNotInstalledError } from "@ido-bata/ae-a8n";
 import type { HostTransport } from "@ido-bata/ae-a8n";
 
 import {
@@ -1213,13 +1214,6 @@ class ScriptKindTransport implements HostTransport {
   }
 }
 
-/** Same route, but the transport attests it kept no spawn record. */
-class ScriptKindAttestingTransport extends ScriptKindTransport {
-  pendingLaunch(): null {
-    return null;
-  }
-}
-
 /** Same route, but the transport kept a pending-launch record. */
 class ScriptKindRecordTransport extends ScriptKindTransport {
   pendingLaunch() {
@@ -1230,6 +1224,16 @@ class ScriptKindRecordTransport extends ScriptKindTransport {
       presentAtLastLookup: true,
       session: null,
     };
+  }
+}
+
+/** Same route, rejecting with the one typed pre-host-contact proof. */
+class ScriptKindNotInstalledTransport extends ScriptKindTransport {
+  override launch(): Promise<void> {
+    this.launches += 1;
+    return Promise.reject(
+      new AfterEffectsNotInstalledError(["/nonexistent/AE.app"]),
+    );
   }
 }
 
@@ -1310,10 +1314,45 @@ describe("a launch rejection on a non-fake transport", () => {
     expect(next.results[0]?.failure?.name).toBe("RouteAdmissionError");
   });
 
-  it("releases the route when the transport attests no pending launch", async () => {
-    const file = writeSpec("realkind-attested.spec.ts", specBody);
-    const transport = new ScriptKindAttestingTransport();
+  it("keeps the route refused when pendingLaunch() answers null — null is not proof", async () => {
+    const file = writeSpec("realkind-null.spec.ts", specBody);
+    // pendingLaunch() === null means "started nothing" OR "ownership
+    // proven" — the transport contract cannot tell them apart, so the
+    // rejection holds the claim like any unproven outcome (issue #192
+    // re-audit).
+    class NullAttestingTransport extends ScriptKindTransport {
+      pendingLaunch(): null {
+        return null;
+      }
+    }
+    const transport = new NullAttestingTransport();
     const summary = await run(scriptKindOptions(file, transport));
+    expect(summary.results[0]?.failure?.phase).toBe("launch");
+
+    const markerDir = join(pendingDir, "transport-script-invocation");
+    const markers = existsSync(markerDir)
+      ? readdirSync(markerDir).filter((name) => name.endsWith(".json"))
+      : [];
+    expect(markers).toHaveLength(1);
+
+    const nextDir = mkdtempSync(join(tmpdir(), "ae-test-realkind-null-"));
+    extraDirs.push(nextDir);
+    const nextTransport = new ScriptKindTransport();
+    const next = await run(
+      scriptKindOptions(file, nextTransport, { resultsDir: nextDir }),
+    );
+    expect(nextTransport.launches).toBe(0);
+    expect(next.results[0]?.failure?.name).toBe("RouteAdmissionError");
+  });
+
+  it("releases the route on a typed pre-host-contact rejection", async () => {
+    const file = writeSpec("realkind-notinstalled.spec.ts", specBody);
+    // AfterEffectsNotInstalledError is thrown by install resolution
+    // before any transport or spawn exists — the one positive proof a
+    // non-fake rejection can carry (issue #192 re-audit).
+    const transport = new ScriptKindNotInstalledTransport();
+    const summary = await run(scriptKindOptions(file, transport));
+    expect(transport.launches).toBe(1);
     expect(summary.results[0]?.failure?.phase).toBe("launch");
 
     const markerDir = join(pendingDir, "transport-script-invocation");
@@ -1327,7 +1366,7 @@ describe("a launch rejection on a non-fake transport", () => {
     // is admitted and re-proves ownership itself.
     const nextDir = mkdtempSync(join(tmpdir(), "ae-test-realkind-ok-"));
     extraDirs.push(nextDir);
-    const nextTransport = new ScriptKindAttestingTransport();
+    const nextTransport = new ScriptKindTransport();
     const next = await run(
       scriptKindOptions(file, nextTransport, { resultsDir: nextDir }),
     );

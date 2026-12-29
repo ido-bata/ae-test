@@ -1,13 +1,13 @@
 /**
- * Launch-rejection classification (issue #192).
+ * Launch-rejection classification (issue #192, re-audit).
  *
- * The fixture releases its route claim only when the rejection — plus
- * the transport evidence collected after it settled — proves no host
- * process exists. Unknown, unreadable and contradictory rejections
- * hold the claim: the route keeps refusing admission until permitted
- * management reconciles it. These tests pin both sides of that
- * boundary using the real public error classes and the diagnostic
- * codes a wrapped `AfterEffectsError` carries.
+ * The fixture releases its route claim only on positive proof that no
+ * host process exists: an `AfterEffectsNotInstalledError` in a fully
+ * audited cause chain, or the in-process fake transport kind. Every
+ * weaker signal — `pendingLaunch() === null`, a top-level `TypeError`,
+ * exception names, "nothing was started" wording, an unauditable cause
+ * chain — holds the claim: the route keeps refusing admission until
+ * permitted management reconciles it.
  */
 
 import { describe, expect, it } from "vitest";
@@ -99,7 +99,7 @@ describe("launchRejectionMayHaveStartedHost — hold classes", () => {
     ).toBe(true);
   });
 
-  it("holds on a readiness-classified HostUnavailableError only", () => {
+  it("holds on every HostUnavailableError — the type cannot fix the stage", () => {
     const classified = new HostUnavailableError("not ready", {
       phase: "extendscript-response",
       reason: "probe-failure",
@@ -107,19 +107,17 @@ describe("launchRejectionMayHaveStartedHost — hold classes", () => {
       detail: "denied",
     } as never);
     expect(launchRejectionMayHaveStartedHost(classified)).toBe(true);
-    // The plain refusal — host script missing, nothing spawned — releases.
+    // The plain refusal is genuinely pre-spawn ("host script not
+    // found"), but the same type also covers post-connect channel
+    // refusals — without stage evidence it cannot release.
     expect(
       launchRejectionMayHaveStartedHost(new HostUnavailableError("no host script")),
-    ).toBe(false);
+    ).toBe(true);
   });
 });
 
 describe("launchRejectionMayHaveStartedHost — provable not-started", () => {
-  it("releases on ae-a8n's argument-validation TypeError", () => {
-    expect(launchRejectionMayHaveStartedHost(new TypeError("bad option"))).toBe(false);
-  });
-
-  it("releases on AfterEffectsNotInstalledError anywhere in the chain", () => {
+  it("releases on AfterEffectsNotInstalledError anywhere in a fully audited chain", () => {
     expect(
       launchRejectionMayHaveStartedHost(new AfterEffectsNotInstalledError(["/opt/ae"])),
     ).toBe(false);
@@ -130,26 +128,11 @@ describe("launchRejectionMayHaveStartedHost — provable not-started", () => {
     ).toBe(false);
   });
 
-  it("releases on the session.launch 'nothing was started' contract", () => {
-    expect(
-      launchRejectionMayHaveStartedHost(
-        new AfterEffectsError("nothing was started", "session.launch"),
-      ),
-    ).toBe(false);
-    // The same wording on another op is not the launch contract.
-    expect(
-      launchRejectionMayHaveStartedHost(
-        new AfterEffectsError("nothing was started", "session.recover"),
-      ),
-    ).toBe(true);
-  });
-
-  it("releases when the transport attests no pending launch", () => {
-    expect(
-      launchRejectionMayHaveStartedHost(new Error("spawn failed"), {
-        pendingLaunch: null,
-      }),
-    ).toBe(false);
+  it("does not release on the exception name alone", () => {
+    const lookalike = Object.assign(new Error("not installed?"), {
+      name: "AfterEffectsNotInstalledError",
+    });
+    expect(launchRejectionMayHaveStartedHost(lookalike)).toBe(true);
   });
 
   it("releases for the in-process fake — it cannot leave a real host", () => {
@@ -169,10 +152,48 @@ describe("launchRejectionMayHaveStartedHost — provable not-started", () => {
   });
 });
 
-describe("launchRejectionMayHaveStartedHost — unproven stays held", () => {
+describe("launchRejectionMayHaveStartedHost — weak signals hold", () => {
+  it("holds on pendingLaunch() === null — null is ambiguous by contract", () => {
+    // The transport returns null both when it started nothing AND when
+    // ownership was proven: it is silence, not attestation.
+    expect(
+      launchRejectionMayHaveStartedHost(new Error("spawn failed"), {
+        pendingLaunch: null,
+      }),
+    ).toBe(true);
+  });
+
+  it("holds on a top-level TypeError — the name cannot fix the stage", () => {
+    expect(launchRejectionMayHaveStartedHost(new TypeError("bad option"))).toBe(true);
+    // Even beside an attesting transport: null is not proof.
+    expect(
+      launchRejectionMayHaveStartedHost(new TypeError("bad option"), {
+        pendingLaunch: null,
+        transportKind: "script-invocation",
+      }),
+    ).toBe(true);
+  });
+
+  it("holds on 'nothing was started' wording — it is emitted post-bind too", () => {
+    // ae-a8n throws this exact contract both before spawn (host script
+    // header) and after a dispatcher session bound without a verified
+    // extension set — a host may exist in the second case.
+    expect(
+      launchRejectionMayHaveStartedHost(
+        new AfterEffectsError("nothing was started", "session.launch"),
+      ),
+    ).toBe(true);
+    expect(
+      launchRejectionMayHaveStartedHost(
+        new AfterEffectsError(
+          "the dispatcher session bound without a verified extension set; nothing was started",
+          "session.launch",
+        ),
+      ),
+    ).toBe(true);
+  });
+
   it("holds on an unknown rejection with no exonerating evidence", () => {
-    // The audit counterexample: an unclassified rejection must not
-    // release ownership — a host may exist that nobody reconciled.
     expect(launchRejectionMayHaveStartedHost(new Error("spawn failed"))).toBe(true);
     expect(
       launchRejectionMayHaveStartedHost(new Error("spawn failed"), {
@@ -187,7 +208,7 @@ describe("launchRejectionMayHaveStartedHost — unproven stays held", () => {
     ).toBe(true);
   });
 
-  it("holds on a pending-launch record beside a not-started claim", () => {
+  it("holds on a pending-launch record beside any not-started claim", () => {
     expect(
       launchRejectionMayHaveStartedHost(new TypeError("bad option"), {
         pendingLaunch: PENDING_RECORD,
@@ -195,7 +216,7 @@ describe("launchRejectionMayHaveStartedHost — unproven stays held", () => {
     ).toBe(true);
     expect(
       launchRejectionMayHaveStartedHost(
-        new AfterEffectsError("nothing was started", "session.launch"),
+        new AfterEffectsNotInstalledError(["/opt/ae"]),
         { pendingLaunch: PENDING_RECORD },
       ),
     ).toBe(true);
@@ -212,8 +233,10 @@ describe("launchRejectionMayHaveStartedHost — unproven stays held", () => {
       ).toBe(true);
     }
   });
+});
 
-  it("does not trust a TypeError buried in a cause chain", () => {
+describe("launchRejectionMayHaveStartedHost — cause-chain audit", () => {
+  it("does not release on a TypeError buried in a cause chain", () => {
     expect(
       launchRejectionMayHaveStartedHost(
         new Error("outer", { cause: new TypeError("inner") }),
@@ -232,5 +255,25 @@ describe("launchRejectionMayHaveStartedHost — unproven stays held", () => {
       cause: { cause: { cause: new AfterEffectsNotInstalledError(["/opt/ae"]) } },
     };
     expect(launchRejectionMayHaveStartedHost(deepProof)).toBe(false);
+  });
+
+  it("does not release on a proof buried past the walk bound", () => {
+    // Seventeen causes deep: the not-installed proof sits beyond the
+    // audit bound, so the chain is unauditable and holds.
+    let deep: Record<string, unknown> = {
+      cause: new AfterEffectsNotInstalledError(["/opt/ae"]),
+    };
+    for (let i = 0; i < 20; i += 1) {
+      deep = { cause: deep };
+    }
+    expect(launchRejectionMayHaveStartedHost(deep)).toBe(true);
+  });
+
+  it("does not release on a proof inside a cyclic chain", () => {
+    // The proof node is visited, but its self-referencing cause makes
+    // the chain unauditable — visited evidence cannot release.
+    const proof = new AfterEffectsNotInstalledError(["/opt/ae"]);
+    (proof as { cause?: unknown }).cause = proof;
+    expect(launchRejectionMayHaveStartedHost(proof)).toBe(true);
   });
 });
