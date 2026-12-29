@@ -1,0 +1,6 @@
+{
+  "specs": ["real-host/receiver.spec.mjs"],
+  "host": "real",
+  "resultsDir": ".ae-test-results/receiver",
+  "projectsDir": "."
+}
