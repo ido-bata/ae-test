@@ -335,7 +335,7 @@ export function trackDeferredRecovery(work: DeferredRecoveryWork): Promise<void>
       }
       const left = remainingMs();
       if (left > 0) {
-        const sweep = work.fixture.teardown();
+        const sweep = work.fixture.teardown(left);
         const settled = await settleWithin(sweep, left);
         if (!settled.settled) {
           mark("teardown-timeout", "final sweep did not settle");

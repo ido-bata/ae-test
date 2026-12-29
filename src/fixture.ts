@@ -446,7 +446,7 @@ export class TestFixture {
    * test failed, and it must not be lost when the test passed either — an AE
    * that did not quit is the next test's problem.
    */
-  async teardown(): Promise<CleanupOutcome | undefined> {
+  async teardown(timeoutMs?: number): Promise<CleanupOutcome | undefined> {
     const session = this.#session;
     this.#session = undefined;
     if (session === undefined) {
@@ -454,7 +454,11 @@ export class TestFixture {
     }
     let residual: "zero" | "present" | "unknown" | "not-applicable" = "unknown";
     try {
-      const result = await session.close({ unsavedChanges: "discard" });
+      const closeOptions = {
+        unsavedChanges: this.#routeId === ROUTE_RUNNER_FAKE_HOST ? "discard" : "refuse",
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      } as const;
+      const result = await session.close(closeOptions);
       // `quit: true` is the session's own report. Only the gate knows
       // whether this route owns an OS process whose closure still needs
       // independent verification — see RouteGate.closureResidual.
@@ -464,6 +468,13 @@ export class TestFixture {
           status: "failed",
           name: "HostLeftRunning",
           message: `After Effects was not quit: ${result.reason ?? "no reason given"}`,
+        };
+      }
+      if (residual === "unknown" || residual === "present") {
+        return {
+          status: "failed",
+          name: "ClosureUnverified",
+          message: `quit acknowledged but independent closure is ${residual}; route held`,
         };
       }
       // Verified closure is the run's recovery need determined absent:

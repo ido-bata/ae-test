@@ -319,6 +319,9 @@ export type TestResultExtras = {
   readonly timing?: {
     readonly launchMs?: number;
     readonly bodyMs?: number;
+    /** Same-machine monotonic marks, not durations or wall-clock timestamps. */
+    readonly bodySettledAtMs?: number;
+    readonly reclaimedAtMs?: number;
     readonly drainMs?: number;
     readonly teardownMs?: number;
   };

@@ -86,6 +86,10 @@ export class RouteGate {
     if (!admission.admit) {
       throw new RouteAdmissionError(routeId, admission.reason);
     }
+    if ((process.platform === "darwin" || this.#platform === "darwin") &&
+        (routeId === ROUTE_RUNNER_REAL_HOST || routeId === ROUTE_EXAMPLE_REAL_HOST)) {
+      throw new RouteAdmissionError(routeId, "no launch-bound local Mac executor; route metadata cannot enforce T/D");
+    }
   }
 
   /**
