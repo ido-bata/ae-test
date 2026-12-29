@@ -2,19 +2,28 @@
 /**
  * One-shot acceptance measurement (issue #201).
  *
- *   node scripts/oneshot-measure.mjs [--runs <n>] [--spec <file>] [--out <file>]
+ *   node scripts/oneshot-measure.mjs [--runs <n>] [--spec <file>] [--out <file>] [--run-bound <ms>]
  *
  * Runs the built CLI (`dist/cli.js --fake-host`) against a single real
  * operation spec `n` times and reports, per FR2 of #201:
  *
- *   - success rate, manual-intervention rate (always 0 — no interactive
- *     input exists on this path), reclaim rate (cleanup.status per run)
+ *   - business outcome (status passed/failed/interrupted), reclaim rate
+ *     (cleanup.status per run), and exit health (exit code, watchdog
+ *     fires) as SEPARATE rates — a run can pass its assertions yet leave
+ *     the process unclean, and the summary must not blur that
  *   - elapsed distribution and max, split into launch / body / drain /
  *     teardown from `report.json`'s per-result `timing` — launch time is
  *     never conflated with processing or post-processing exit time
- *   - CLI exit lag: process wall time minus the runner's own durationMs,
- *     which is the only honest measure of "report printed but process
- *     still alive" (the exit watchdog would have failed such a run)
+ *   - CLI exit lag: wall time from the moment the FINAL report.json
+ *     (partial flag cleared) was observed on disk until process exit —
+ *     the honest measure of "report received but process still alive".
+ *     `report.durationMs` is the runner's own clock and cannot see work
+ *     the runner delegated past its return, so it is not the receipt
+ *     point
+ *
+ * Every child wait is bounded by `--run-bound` (default 60000 ms): a run
+ * that outlives it is SIGKILLed by the harness and recorded as
+ * `boundExceeded` — the measurement itself never hangs on a wedged CLI.
  *
  * Declared targets, fixed BEFORE this measurement from existing evidence
  * (do not tune them after seeing numbers):
@@ -44,16 +53,20 @@ const CLI = join(ROOT, "dist", "cli.js");
 const DIST_URL = new URL("../dist/index.js", import.meta.url).href;
 
 function parseArgs(argv) {
-  const options = { runs: 10, spec: undefined, out: undefined };
+  const options = { runs: 10, spec: undefined, out: undefined, runBound: 60_000 };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--runs") options.runs = Number(argv[++i]);
     else if (arg === "--spec") options.spec = argv[++i];
     else if (arg === "--out") options.out = argv[++i];
+    else if (arg === "--run-bound") options.runBound = Number(argv[++i]);
     else throw new Error(`unknown argument: ${arg}`);
   }
   if (!Number.isInteger(options.runs) || options.runs <= 0) {
     throw new Error("--runs needs a positive integer");
+  }
+  if (!Number.isFinite(options.runBound) || options.runBound <= 0) {
+    throw new Error("--run-bound needs a positive number of milliseconds");
   }
   return options;
 }
@@ -93,23 +106,56 @@ async function main() {
     const runs = [];
     for (let i = 0; i < options.runs; i++) {
       const resultsDir = join(work, `results-${i}`);
+      const reportPath = join(resultsDir, "report.json");
       const started = performance.now();
+      let reportReceiptMs = null;
+      let childDone = false;
+      // Receipt watcher: the final report.json is the one whose `partial`
+      // flag has cleared. Poll it while the child runs so exit lag is
+      // measured from when a consumer could actually read the result,
+      // not from the runner's internal durationMs.
+      const receiptWatch = (async () => {
+        const giveUpAt = started + options.runBound + 10_000;
+        while (!childDone && performance.now() < giveUpAt) {
+          try {
+            const parsed = JSON.parse(readFileSync(reportPath, "utf-8"));
+            if (parsed.partial !== true) {
+              reportReceiptMs = performance.now();
+              return;
+            }
+          } catch {
+            // absent or mid-write; retry
+          }
+          await new Promise((resolvePromise) => setTimeout(resolvePromise, 20));
+        }
+      })();
       let exitCode = 0;
       let stderr = "";
+      let boundExceeded = false;
       try {
         await execFileAsync(
           process.execPath,
           [CLI, "--fake-host", specPath, "--results-dir", resultsDir, "--projects-dir", join(projectDir, "fixtures")],
-          { cwd: projectDir },
+          {
+            cwd: projectDir,
+            timeout: options.runBound,
+            killSignal: "SIGKILL",
+            maxBuffer: 16 * 1024 * 1024,
+          },
         );
       } catch (error) {
-        exitCode = error.code ?? 1;
+        boundExceeded = error.killed === true;
+        exitCode = error.code ?? (boundExceeded ? 137 : 1);
         stderr = String(error.stderr ?? "");
+      } finally {
+        childDone = true;
       }
-      const wallMs = Math.round(performance.now() - started);
+      const wallEnd = performance.now();
+      await receiptWatch;
+      const wallMs = Math.round(wallEnd - started);
       let report;
       try {
-        report = JSON.parse(readFileSync(join(resultsDir, "report.json"), "utf-8"));
+        report = JSON.parse(readFileSync(reportPath, "utf-8"));
       } catch {
         report = undefined;
       }
@@ -117,10 +163,12 @@ async function main() {
       runs.push({
         wallMs,
         exitCode,
-        status: result?.status ?? "no-report",
+        boundExceeded,
+        status: result?.status ?? (boundExceeded ? "bound-exceeded" : "no-report"),
         cleanup: result?.cleanup?.status ?? "absent",
         durationMs: report?.durationMs ?? null,
-        exitLagMs: typeof report?.durationMs === "number" ? wallMs - report.durationMs : null,
+        exitLagMs:
+          reportReceiptMs === null ? null : Math.round(wallEnd - reportReceiptMs),
         timing: result?.timing ?? {},
         watchdog: /still alive/.test(stderr),
       });
@@ -135,8 +183,16 @@ async function main() {
       schema: "ae-test.oneshot-measure/v1",
       spec: specPath,
       runs: options.runs,
-      successRate: runs.filter((r) => r.status === "passed").length / runs.length,
+      runBoundMs: options.runBound,
+      // Three separate rates: business outcome, resource reclaim, and
+      // process-exit health. They answer different questions and must not
+      // be merged into a single "success" number.
+      businessPassRate: runs.filter((r) => r.status === "passed").length / runs.length,
       reclaimRate: runs.filter((r) => r.cleanup === "ok").length / runs.length,
+      cleanExitRate:
+        runs.filter((r) => r.exitCode === 0 && !r.watchdog && !r.boundExceeded).length /
+        runs.length,
+      boundExceeded: runs.filter((r) => r.boundExceeded).length,
       watchdogFires: runs.filter((r) => r.watchdog).length,
       wallMs: stats(pick("wallMs")),
       exitLagMs: stats(pick("exitLagMs")),
