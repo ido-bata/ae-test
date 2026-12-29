@@ -46,6 +46,9 @@ Options:
   --projects-dir <dir>    Where .aep fixtures live (default: fixtures)
   --timeout <ms>          Per-test body budget (default: 60000); launch
                           and teardown have their own bounds
+  --spec-load-timeout <ms>  Bound on importing each spec file
+                          (default: 30000); a file that exceeds it is a
+                          load failure, not a hung run
   --deadline-caller <ms>  Whole-run caller wait budget, measured from just
                           before the run starts (with --deadline-stop and
                           --deadline-recovery; all three or none)
@@ -84,6 +87,7 @@ type CliOptions = {
   baselineDir?: string;
   projectsDir?: string;
   timeoutMs?: number;
+  specLoadTimeoutMs?: number;
   deadlineCallerMs?: number;
   deadlineStopMs?: number;
   deadlineRecoveryMs?: number;
@@ -169,6 +173,15 @@ function parse(argv: readonly string[]): Parsed {
           return { files, options, error: "--timeout needs a positive number" };
         }
         options.timeoutMs = parsed;
+        break;
+      }
+      case "--spec-load-timeout": {
+        const value = next();
+        const parsed = Number(value);
+        if (value === undefined || !Number.isFinite(parsed) || parsed <= 0) {
+          return { files, options, error: "--spec-load-timeout needs a positive number" };
+        }
+        options.specLoadTimeoutMs = parsed;
         break;
       }
       case "--deadline-caller":
@@ -402,6 +415,7 @@ async function main(): Promise<number> {
   const baselineDir = pick(options.baselineDir, cfgPath(config.baselineDir));
   const projectsDir = pick(options.projectsDir, cfgPath(config.projectsDir));
   const timeoutMs = pick(options.timeoutMs, config.timeoutMs);
+  const specLoadTimeoutMs = pick(options.specLoadTimeoutMs, config.specLoadTimeoutMs);
   const grep = pick(options.grep, config.grep);
   const capabilities = pick(options.capabilities, config.capabilities);
   const hostScript = pick(options.hostScript, cfgPath(config.hostScript));
@@ -426,6 +440,7 @@ async function main(): Promise<number> {
     ...(baselineDir === undefined ? {} : { baselineDir }),
     ...(projectsDir === undefined ? {} : { projectsDir }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(specLoadTimeoutMs === undefined ? {} : { specLoadTimeoutMs }),
     ...(grep === undefined ? {} : { grep }),
     ...(capabilities === undefined ? {} : { capabilityFilter: capabilities }),
     ...(options.updateSnapshots === undefined ? {} : { updateSnapshots: options.updateSnapshots }),
@@ -513,9 +528,105 @@ async function main(): Promise<number> {
     process.off("SIGTERM", onInterrupt);
   }
   process.stdout.write(`${formatRun(summary)}\n`);
+  // The one-shot contract ends at process exit, not at the printed report
+  // (issue #201): a healthy run drains the event loop within a short grace.
+  // Deferred recovery is already bounded by the run's recovery deadline, so
+  // the watchdog waits past it rather than flagging work still in flight.
+  const exitGraceMs = 2_000;
+  const watchdogDelayMs =
+    deadline === undefined
+      ? exitGraceMs
+      : Math.max(
+          exitGraceMs,
+          deadline.recoveryDeadlineMs - monotonicNowMs() + exitGraceMs,
+        );
+  armExitWatchdog(watchdogDelayMs);
   // 130 is the conventional "killed by SIGINT" status; the report already
   // records which test was interrupted and which were blocked.
   return interrupt.signal.aborted ? 130 : exitCodeFor(summary);
+}
+
+/**
+ * Detects the "report printed but the process would not exit" failure
+ * (issue #201). The timer is unref'd, so a healthy run exits before it can
+ * fire; if ref'd handles — a leaked timer, an unterminated worker, a close
+ * still in flight after the runner already reported — keep the loop alive
+ * past the bound, the watchdog names them and fails honestly instead of
+ * letting the CLI linger silently. `process.exit` here is not hiding
+ * abandonment: the active resources are reported first, and the exit code
+ * stays non-zero.
+ */
+function armExitWatchdog(delayMs: number): void {
+  const timer = setTimeout(() => {
+    const lingering = lingeringResourceNames(timer);
+    process.stderr.write(
+      `ae-test: the report was written but the process is still alive ${delayMs}ms later` +
+        (lingering.length === 0
+          ? " with no identifiable resource"
+          : `; active resources: ${lingering.join(", ")}`) +
+        "\n",
+    );
+    process.exit(1);
+  }, delayMs);
+  timer.unref();
+}
+
+/**
+ * Names the ref'd handles/requests still alive, excluding the watchdog's
+ * own timer. Uses the diagnostic internals when present and falls back to
+ * the public resource summary; either way the watchdog's own Timeout is
+ * never reported as the culprit.
+ */
+function lingeringResourceNames(except: unknown): string[] {
+  const proc = process as unknown as {
+    _getActiveHandles?: () => unknown[];
+    _getActiveRequests?: () => unknown[];
+    getActiveResourcesInfo?: () => string[];
+  };
+  const names = new Set<string>();
+  try {
+    const handles = proc._getActiveHandles?.();
+    const requests = proc._getActiveRequests?.();
+    // The watchdog's own timer is excluded by identity here, so a
+    // "Timeout" reported through this path is a real leaked timer.
+    // Unref'd handles cannot be why the process is still alive; skip them.
+    for (const handle of handles ?? []) {
+      if (handle === except || hasRefFalse(handle)) continue;
+      names.add(resourceName(handle));
+    }
+    for (const request of requests ?? []) {
+      if (hasRefFalse(request)) continue;
+      names.add(resourceName(request));
+    }
+  } catch {
+    // Diagnostic internals are best-effort; the public summary below still
+    // reports *something* when they are unavailable or throw.
+  }
+  try {
+    // Unref'd resources — including this watchdog's own timer — are not
+    // "active", so every entry here keeps the loop alive and is a real
+    // suspect. Timers live in the timer wheel rather than the handle
+    // list, which is why the public summary is needed alongside it.
+    for (const info of proc.getActiveResourcesInfo?.() ?? []) {
+      names.add(info);
+    }
+  } catch {
+    // Nothing identifiable — the caller reports the bare fact.
+  }
+  return [...names];
+}
+
+function hasRefFalse(resource: unknown): boolean {
+  const hasRef = (resource as { hasRef?: unknown } | null | undefined)?.hasRef;
+  return typeof hasRef === "function" && hasRef.call(resource) === false;
+}
+
+function resourceName(resource: unknown): string {
+  const ctor = (resource as { constructor?: { name?: unknown } } | null | undefined)
+    ?.constructor?.name;
+  return typeof ctor === "string" && ctor !== "" && ctor !== "Object"
+    ? ctor
+    : typeof resource;
 }
 
 /**

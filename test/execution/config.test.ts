@@ -275,6 +275,40 @@ describe("CLI with config and discovery", () => {
   });
 });
 
+describe("CLI one-shot exit (issue #201)", () => {
+  it("exits non-zero and names the lingering resource when the process cannot drain", () => {
+    const project = join(dir, "project");
+    mkdirSync(project, { recursive: true });
+    const spec = join(project, "leak.spec.mjs");
+    writeFileSync(
+      spec,
+      `import { test } from ${JSON.stringify(DIST_URL)};\n` +
+        `test("leaks a handle", async () => { setInterval(() => {}, 1_000); });\n`,
+      "utf-8",
+    );
+    const result = cli(
+      ["--fake-host", spec, "--results-dir", join(dir, "results")],
+      project,
+    );
+    // The run itself passed and printed its report; the exit watchdog then
+    // caught the leaked interval instead of letting the CLI linger.
+    expect(result.stderr).toMatch(/still alive/);
+    expect(result.stderr).toMatch(/Timeout/);
+    expect(result.status).toBe(1);
+  });
+
+  it("exits without the watchdog firing on a clean run", () => {
+    const project = join(dir, "project");
+    writeSpec(project, "clean.spec.mjs");
+    const result = cli(
+      ["--fake-host", "--results-dir", join(dir, "results")],
+      project,
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).not.toMatch(/still alive/);
+  });
+});
+
 describe("CLI deadline budgets", () => {
   const resultsDir = (): string => join(dir, "results");
 
