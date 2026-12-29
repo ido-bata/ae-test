@@ -770,23 +770,19 @@ function envDurationMs(
  * blocked inside spec evaluation, a test body, or a report write — the
  * cases every in-process watchdog is blind to. At `interruptInMs` it sends
  * the process SIGINT (the same graceful path as a terminal Ctrl-C); at
- * `killAtMs` it reports and sends SIGKILL. Durable recovery claims live in
- * files, so a forced exit forfeits no tracking state. The worker is unref'd
- * and terminated on the normal path.
+ * `killAtMs` it sends SIGKILL without I/O that could block escalation.
+ * Durable recovery claims survive forced exit. The worker is unref'd and
+ * terminated on the normal path.
  */
 function armOverallEnforcer(interruptInMs: number, killAtMs: number): () => void {
   const worker = new Worker(
     `const { workerData } = require("node:worker_threads");
-const fs = require("node:fs");
 const { interruptInMs, killAtMs, pid } = workerData;
 setTimeout(() => {
   try { process.kill(pid, "SIGINT"); } catch {}
 }, Math.max(0, interruptInMs));
 setTimeout(() => {
-  try {
-    fs.writeSync(2, "ae-test: the overall run bound was exceeded; forcing exit\\n");
-    process.kill(pid, "SIGKILL");
-  } catch {}
+  try { process.kill(pid, "SIGKILL"); } catch {}
 }, Math.max(0, killAtMs));`,
     {
       eval: true,

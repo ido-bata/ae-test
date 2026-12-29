@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
 
@@ -368,13 +368,15 @@ test("attaches", async ({ fixture }) => {
 describe("one-shot bounds (issue #201)", () => {
   it("bounds a spec file whose import never settles", async () => {
     const file = writeSpec("hung.spec.ts", `await new Promise(() => {});\n`);
-    const summary = await run(options(file, { specLoadTimeoutMs: 100 }));
-    expect(summary.results).toHaveLength(1);
+    const next = writeSpec("next.spec.ts", `test("next", async () => {});\n`);
+    const summary = await run(options(file, { files: [file, next], specLoadTimeoutMs: 100 }));
+    expect(summary.results).toHaveLength(2);
     expect(summary.results[0]).toMatchObject({
       status: "failed",
       failure: { name: "SpecLoadTimeoutError", phase: "load" },
     });
     expect(summary.results[0]?.failure?.message).toMatch(/did not finish loading/);
+    expect(summary.results[1]?.status).toBe("passed");
     expect(exitCodeFor(summary)).toBe(1);
   });
 
@@ -394,61 +396,58 @@ describe("one-shot bounds (issue #201)", () => {
   });
 
   it("starts no further spec import once the caller deadline has expired", async () => {
-    // The first file's import outlives the caller wait, so its bound is the
-    // remaining caller budget. Once that expires the loop must stop
-    // starting imports: every result is a load failure — no spec module's
-    // test() ever executes. (The second file's gate check lands within a
-    // sub-millisecond timer-early-fire window of the deadline, so it may
-    // slip through with a ~0ms bound and fail to load instantly; what must
-    // hold either way is that nothing it registered runs.)
+    const firstImport = join(specsDir, "first-imported");
+    const secondImport = join(specsDir, "second-imported");
     const slow = writeSpec(
       "slow-import.spec.ts",
-      `await new Promise((resolvePromise) => setTimeout(resolvePromise, 2_000));\ntest("slow", async () => {});\n`,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(firstImport)}, "");
+await new Promise(() => {});`,
     );
     const marker = writeSpec(
       "marker.spec.ts",
-      `test("marker", async () => {});\n`,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(secondImport)}, "");
+test("marker", async () => {});`,
     );
     const now = monotonicNowMs();
     const deadline: RunDeadline = {
-      callerDeadlineMs: now + 300,
-      stopDeadlineMs: now + 400,
+      callerDeadlineMs: now + 700,
+      stopDeadlineMs: now + 800,
       recoveryDeadlineMs: now + 5_000,
     };
     const summary = await run(
       options(slow, {
         files: [slow, marker],
-        specLoadTimeoutMs: 10_000,
+        specLoadTimeoutMs: 2_000,
         deadline,
       }),
     );
-    expect(summary.results.length).toBeGreaterThanOrEqual(1);
-    expect(summary.results.length).toBeLessThanOrEqual(2);
-    for (const result of summary.results) {
-      expect(result).toMatchObject({
-        status: "failed",
-        failure: { name: "SpecLoadTimeoutError", phase: "load" },
-      });
-    }
+    expect(existsSync(firstImport)).toBe(true);
+    expect(existsSync(secondImport)).toBe(false);
+    expect(summary.results).toMatchObject([{
+      status: "timed-out",
+      failure: { name: "RunDeadlineError", phase: "load" },
+    }]);
   });
 
-  it("never imports a second spec file when the caller deadline is already spent", async () => {
-    // With the caller wait long gone, the first file is still attempted —
-    // its registration is what the expired classification is computed
-    // from — but the second file's module must never even be imported:
-    // its top-level side effect is the observable proof.
+  it("reports a load deadline without importing the first spec when the budget is spent", async () => {
+    const imported = join(specsDir, "imported");
+    const ran = join(specsDir, "ran");
     const first = writeSpec(
       "first.spec.ts",
-      `test("first", async () => {});\n`,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(imported)}, "");
+test("first", async () => { writeFileSync(${JSON.stringify(ran)}, ""); });
+await new Promise(() => {});`,
     );
-    const marker = writeSpec(
-      "never-imported.spec.ts",
-      `globalThis.__neverImported = (globalThis.__neverImported ?? 0) + 1;\ntest("never", async () => {});\n`,
-    );
+    const transport = new FakeAfterEffectsTransport();
+    const launch = vi.spyOn(transport, "launch");
     const now = monotonicNowMs();
     const summary = await run(
       options(first, {
-        files: [first, marker],
+        transport,
+        specLoadTimeoutMs: 1_500,
         deadline: {
           callerDeadlineMs: now - 1_000,
           stopDeadlineMs: now - 500,
@@ -456,15 +455,20 @@ describe("one-shot bounds (issue #201)", () => {
         },
       }),
     );
-    expect(
-      (globalThis as { __neverImported?: number }).__neverImported,
-    ).toBeUndefined();
-    // The first file's test still gets the expired classification.
-    expect(summary.results[0]).toMatchObject({
+    expect(existsSync(imported)).toBe(false);
+    expect(existsSync(ran)).toBe(false);
+    expect(launch).not.toHaveBeenCalled();
+    expect(monotonicNowMs() - now).toBeLessThan(1_000);
+    expect(summary.results).toMatchObject([{
       status: "timed-out",
-      failure: { name: "RunDeadlineError" },
-    });
-    delete (globalThis as { __neverImported?: number }).__neverImported;
+      failure: {
+        name: "RunDeadlineError",
+        message: expect.stringContaining("caller deadline expired before spec import"),
+        phase: "load",
+        recovery: { delivery: "not-sent", state: "not-required", reentry: "blocked" },
+      },
+    }]);
+    expect(exitCodeFor(summary)).toBe(1);
   });
 
   it("drops a test() a settled spec module registers while the next file loads", async () => {

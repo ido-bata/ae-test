@@ -34,6 +34,7 @@ import {
   findConfigFile,
   loadConfigFile,
   monotonicNowMs,
+  type RunSummary,
 } from "../../dist/index.js";
 
 const CLI = resolve(import.meta.dirname, "..", "..", "dist", "cli.js");
@@ -68,7 +69,13 @@ function writeSpec(dirPath: string, name: string, title = "a test"): string {
 
 /** Runs the built CLI; returns { status, stdout, stderr }. */
 function cli(args: readonly string[], cwd: string) {
-  const run = spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf-8" });
+  const run = spawnSync(process.execPath, [CLI, ...args], {
+    cwd,
+    encoding: "utf-8",
+    env: { ...process.env, VITEST: "1", AE_TEST_PENDING_DIR: join(dir, "pending-cli") },
+    timeout: 15_000,
+    killSignal: "SIGKILL",
+  });
   return { status: run.status, stdout: run.stdout ?? "", stderr: run.stderr ?? "" };
 }
 
@@ -327,10 +334,8 @@ describe("CLI deadline budgets", () => {
     return [spec, "--fake-host", "--results-dir", resultsDir()];
   }
 
-  function report(): { results: Array<{ status: string; durationMs: number }> } {
-    return JSON.parse(readFileSync(join(resultsDir(), "report.json"), "utf-8")) as {
-      results: Array<{ status: string; durationMs: number }>;
-    };
+  function report(): Pick<RunSummary, "results"> {
+    return JSON.parse(readFileSync(join(resultsDir(), "report.json"), "utf-8")) as Pick<RunSummary, "results">;
   }
 
   it("accepts all three budgets and still passes a normal spec", () => {
@@ -354,6 +359,44 @@ describe("CLI deadline budgets", () => {
     );
     expect(result.status, result.stderr).toBe(0);
     expect(report().results[0]?.status).toBe("passed");
+  });
+
+  it("reports a load deadline without importing a spec on an expired CLI budget", () => {
+    const project = join(dir, "project");
+    const imported = join(dir, "imported");
+    const ran = join(dir, "ran");
+    const spec = writeBodySpec(
+      project,
+      "expired.spec.mjs",
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(imported)}, "");
+test("must not run", async () => { writeFileSync(${JSON.stringify(ran)}, ""); });
+await new Promise(() => {});`,
+    );
+    const began = monotonicNowMs();
+    const result = cli([
+      ...baseArgs(spec),
+      "--spec-load-timeout", "2000",
+      "--deadline-caller", "0.000001",
+      "--deadline-stop", "200",
+      "--deadline-recovery", "1000",
+    ], project);
+    expect(result.status, result.stderr).toBe(1);
+    expect(existsSync(imported)).toBe(false);
+    expect(existsSync(ran)).toBe(false);
+    expect(existsSync(join(dir, "pending-cli"))).toBe(false);
+    expect(monotonicNowMs() - began).toBeLessThan(1_500);
+    const { results } = report();
+    expect(results).toMatchObject([{
+      status: "timed-out",
+      failure: {
+        name: "RunDeadlineError",
+        message: expect.stringContaining("caller deadline expired before spec import"),
+        phase: "load",
+        recovery: { delivery: "not-sent", state: "not-required", reentry: "blocked" },
+      },
+    }]);
+    expect(results[0]?.session).toBeUndefined();
   });
 
   it("caps the post-timeout body drain at the stop deadline", () => {
@@ -540,7 +583,7 @@ describe("CLI deferred recovery", () => {
   function cliAsync(args: readonly string[], cwd: string, pendingDir: string) {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd,
-      env: { ...process.env, AE_TEST_PENDING_DIR: pendingDir },
+      env: { ...process.env, VITEST: "1", AE_TEST_PENDING_DIR: pendingDir },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
