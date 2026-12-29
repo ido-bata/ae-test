@@ -26,6 +26,7 @@ import {
   RouteGate,
   ROUTE_RUNNER_FAKE_HOST,
   ROUTE_RUNNER_REAL_HOST,
+  ROUTE_RUNNER_RECEIVER,
   run,
 } from "../../dist/index.js";
 import type { RouteRecord, RunOptions } from "../../dist/index.js";
@@ -141,6 +142,7 @@ describe("the shipped route record", () => {
       "example-real-host-consumer",
       "gui-backend",
       "foreground-input",
+      ROUTE_RUNNER_RECEIVER,
       "transport:never-seen",
     ]) {
       expect(() => gate.admit(id)).toThrow(RouteAdmissionError);
@@ -237,6 +239,58 @@ describe("RouteGate quarantine", () => {
     expect(gate.closureResidual(ROUTE_RUNNER_REAL_HOST, true)).toBe("unknown");
     expect(gate.closureResidual(ROUTE_RUNNER_REAL_HOST, false)).toBe("present");
     expect(gate.closureResidual(ROUTE_RUNNER_REAL_HOST, undefined)).toBe("unknown");
+  });
+
+  it("classifies receiver closure from the upstream verdict, never from quit (issue #207)", () => {
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_RECEIVER, "qualified")));
+    const verdict = {
+      transportKind: "in-ae-receiver",
+      instance: "receiver-1",
+      quarantine: null,
+      requalified: null,
+    } as const;
+    // `quit` is meaningless on an attached route: false must not read as
+    // "present" and true must not read as verified closure.
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER, false, verdict)).toBe("zero");
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, verdict)).toBe("zero");
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER, undefined, verdict)).toBe("zero");
+    // No verdict, a verdict for another transport, or one that never
+    // bound an instance: all unverifiable => unknown, claim kept.
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER, true)).toBe("unknown");
+    expect(
+      gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+        ...verdict,
+        transportKind: "other",
+      }),
+    ).toBe("unknown");
+    expect(
+      gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+        ...verdict,
+        instance: null,
+      }),
+    ).toBe("unknown");
+    // A quarantined job resolves only on proven requalification; a
+    // refused, timed-out, or unattempted recovery stays unknown.
+    const quarantined = {
+      ...verdict,
+      quarantine: { id: "job-1", reason: "in-flight job unrecovered" },
+    };
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, quarantined)).toBe("unknown");
+    expect(
+      gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+        ...quarantined,
+        requalified: false,
+      }),
+    ).toBe("unknown");
+    expect(
+      gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+        ...quarantined,
+        requalified: true,
+      }),
+    ).toBe("zero");
+    // An unknown residual still quarantines the run gate.
+    gate.recordClosure(ROUTE_RUNNER_RECEIVER, "unknown");
+    expect(() => gate.admit(ROUTE_RUNNER_RECEIVER)).toThrow(/quarantined/);
   });
 
   it("reconcile requires closure evidence and records what it was conditioned on", () => {

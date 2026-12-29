@@ -135,13 +135,15 @@ export {
 export { FAKE_TRANSPORT_KIND, REAL_TRANSPORT_KIND } from "./types.js";
 
 export {
+  RECEIVER_TRANSPORT_KIND,
   RouteAdmissionError,
   RouteGate,
   ROUTE_EXAMPLE_REAL_HOST,
   ROUTE_RUNNER_FAKE_HOST,
   ROUTE_RUNNER_REAL_HOST,
+  ROUTE_RUNNER_RECEIVER,
 } from "./admission/route-gate.js";
-export type { RouteResidual } from "./admission/route-gate.js";
+export type { ReceiverClosureVerdict, RouteResidual } from "./admission/route-gate.js";
 export { admitRoute, loadRouteRecord, parseRouteRecord } from "./admission/routes.js";
 export type { ExecutionRoute, RouteAdmission, RouteQualification, RouteRecord } from "./admission/routes.js";
 

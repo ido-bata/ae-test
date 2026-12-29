@@ -65,6 +65,22 @@
       }
     },
     {
+      "id": "transport:in-ae-receiver",
+      "platform": "any",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport (product-bundled AEGP receiver plug-in)",
+      "containment": "Attached route: no OS process is spawned or owned. The session binds to an already-running After Effects through a per-session channel directory; the plug-in claims jobs only while a live channel token exists, and in-flight jobs past their expiry quarantine the transport until proven recovery (ae-a8n #729/#730).",
+      "deadline": "T = per-test timeoutMs plus the transport's heartbeat/expiry bounds; D = T + bounded teardown including one bounded requalify attempt. The receiver's own expiry and quarantine records are the deadline evidence; no OS-process deadline applies because none is owned.",
+      "ownership": "attached — the transport owns no process; ownership evidence is the bound receiver instance plus channel id/token attestation (ae-a8n #729).",
+      "evidence": "ae-a8n fake-plug-in transport tests (test/receiver/*). No verified-on-real-host run yet; real-AE acceptance is tracked under ae-a8n #675.",
+      "qualification": "unknown",
+      "blockedReason": "NOT_RUN: no verified-on-real-host evidence for the in-AE receiver route (component creation, exception recovery, timeout reclamation, next-job success on an installed After Effects). Requalify only after #675 acceptance evidence exists.",
+      "hardTimeout": {
+        "osProcess": false,
+        "independentDeadline": false,
+        "nonEscapeContainment": false
+      }
+    },
+    {
       "id": "foreground-input",
       "platform": "any",
       "entrypoint": "none",
