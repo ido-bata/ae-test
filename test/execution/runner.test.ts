@@ -20,9 +20,10 @@ import {
   exitCodeFor,
   formatFailure,
   hasFailures,
+  monotonicNowMs,
   run,
 } from "../../dist/index.js";
-import type { RunOptions } from "../../dist/index.js";
+import type { RunDeadline, RunOptions } from "../../dist/index.js";
 
 let resultsDir: string;
 let specsDir: string;
@@ -390,6 +391,130 @@ describe("one-shot bounds (issue #201)", () => {
     expect(typeof result?.timing?.teardownMs).toBe("number");
     // A clean body never enters the settle drain.
     expect(result?.timing?.drainMs).toBeUndefined();
+  });
+
+  it("starts no further spec import once the caller deadline has expired", async () => {
+    // The first file's import outlives the caller wait, so its bound is the
+    // remaining caller budget. Once that expires the loop must stop
+    // starting imports: every result is a load failure — no spec module's
+    // test() ever executes. (The second file's gate check lands within a
+    // sub-millisecond timer-early-fire window of the deadline, so it may
+    // slip through with a ~0ms bound and fail to load instantly; what must
+    // hold either way is that nothing it registered runs.)
+    const slow = writeSpec(
+      "slow-import.spec.ts",
+      `await new Promise((resolvePromise) => setTimeout(resolvePromise, 2_000));\ntest("slow", async () => {});\n`,
+    );
+    const marker = writeSpec(
+      "marker.spec.ts",
+      `test("marker", async () => {});\n`,
+    );
+    const now = monotonicNowMs();
+    const deadline: RunDeadline = {
+      callerDeadlineMs: now + 300,
+      stopDeadlineMs: now + 400,
+      recoveryDeadlineMs: now + 5_000,
+    };
+    const summary = await run(
+      options(slow, {
+        files: [slow, marker],
+        specLoadTimeoutMs: 10_000,
+        deadline,
+      }),
+    );
+    expect(summary.results.length).toBeGreaterThanOrEqual(1);
+    expect(summary.results.length).toBeLessThanOrEqual(2);
+    for (const result of summary.results) {
+      expect(result).toMatchObject({
+        status: "failed",
+        failure: { name: "SpecLoadTimeoutError", phase: "load" },
+      });
+    }
+  });
+
+  it("never imports a second spec file when the caller deadline is already spent", async () => {
+    // With the caller wait long gone, the first file is still attempted —
+    // its registration is what the expired classification is computed
+    // from — but the second file's module must never even be imported:
+    // its top-level side effect is the observable proof.
+    const first = writeSpec(
+      "first.spec.ts",
+      `test("first", async () => {});\n`,
+    );
+    const marker = writeSpec(
+      "never-imported.spec.ts",
+      `globalThis.__neverImported = (globalThis.__neverImported ?? 0) + 1;\ntest("never", async () => {});\n`,
+    );
+    const now = monotonicNowMs();
+    const summary = await run(
+      options(first, {
+        files: [first, marker],
+        deadline: {
+          callerDeadlineMs: now - 1_000,
+          stopDeadlineMs: now - 500,
+          recoveryDeadlineMs: now + 5_000,
+        },
+      }),
+    );
+    expect(
+      (globalThis as { __neverImported?: number }).__neverImported,
+    ).toBeUndefined();
+    // The first file's test still gets the expired classification.
+    expect(summary.results[0]).toMatchObject({
+      status: "timed-out",
+      failure: { name: "RunDeadlineError" },
+    });
+    delete (globalThis as { __neverImported?: number }).__neverImported;
+  });
+
+  it("drops a test() a settled spec module registers while the next file loads", async () => {
+    // late.spec.ts finishes importing, then its detached timer calls test()
+    // while slow.spec.ts is still inside its own import window. The
+    // registration belongs to a module instance whose window already closed,
+    // so it must not join the run — before the seal it would have been
+    // attributed to slow.spec.ts and executed.
+    const late = writeSpec(
+      "late-register.spec.ts",
+      `setTimeout(() => { test("registered too late", async () => {}); }, 30);\ntest("in time", async () => {});\n`,
+    );
+    const slow = writeSpec(
+      "still-loading.spec.ts",
+      `await new Promise((resolvePromise) => setTimeout(resolvePromise, 250));\ntest("slow test", async () => {});\n`,
+    );
+    const summary = await run(
+      options(late, {
+        files: [late, slow],
+        specLoadTimeoutMs: 5_000,
+      }),
+    );
+    expect(summary.results.map((result) => result.title)).toEqual([
+      "in time",
+      "slow test",
+    ]);
+  });
+
+  it("drops a test() an expired spec registers when its import resolves late", async () => {
+    // expired.spec.ts misses its load bound, keeps running detached, and
+    // registers a test when it finally resolves — inside the next file's
+    // import window. The seal on expiry must drop it.
+    const expired = writeSpec(
+      "expired.spec.ts",
+      `await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));\ntest("registered after expiry", async () => {});\n`,
+    );
+    const next = writeSpec(
+      "next.spec.ts",
+      `await new Promise((resolvePromise) => setTimeout(resolvePromise, 280));\ntest("next test", async () => {});\n`,
+    );
+    const summary = await run(
+      options(expired, {
+        files: [expired, next],
+        specLoadTimeoutMs: 350,
+      }),
+    );
+    expect(summary.results).toHaveLength(2);
+    expect(summary.results[0]?.title).toContain("expired.spec.ts");
+    expect(summary.results[0]?.failure?.name).toBe("SpecLoadTimeoutError");
+    expect(summary.results[1]?.title).toBe("next test");
   });
 });
 

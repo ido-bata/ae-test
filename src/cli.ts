@@ -8,6 +8,8 @@
  * "the run never happened" and retrying will not help.
  */
 
+import { Worker } from "node:worker_threads";
+
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -405,6 +407,23 @@ async function main(): Promise<number> {
     return 2;
   }
 
+  // The overall run bound and its SIGKILL escalation grace are environment
+  // inputs, not flags: they exist for harnesses that must bound a possibly
+  // synchronous stall the in-run deadlines cannot see. Unset means the
+  // defaults; a malformed value is a setup error like a bad flag.
+  const overallTimeoutEnv = envDurationMs("AE_TEST_OVERALL_TIMEOUT_MS");
+  if (overallTimeoutEnv.error !== undefined) {
+    process.stderr.write(`${overallTimeoutEnv.error}\n`);
+    return 2;
+  }
+  const killGraceEnv = envDurationMs("AE_TEST_OVERALL_KILL_GRACE_MS");
+  if (killGraceEnv.error !== undefined) {
+    process.stderr.write(`${killGraceEnv.error}\n`);
+    return 2;
+  }
+  const overallTimeoutMs = overallTimeoutEnv.value ?? DEFAULT_OVERALL_TIMEOUT_MS;
+  const killGraceMs = killGraceEnv.value ?? DEFAULT_KILL_GRACE_MS;
+
   // CLI > config > default, per option. Config paths are relative to the
   // config file's directory; CLI paths stay relative to the working
   // directory, resolved downstream as before.
@@ -500,6 +519,26 @@ async function main(): Promise<number> {
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onInterrupt);
 
+  // Parent loss is a stop request, not a silent orphan: when the supervising
+  // process dies the child is reparented to init (ppid 1) on POSIX. The
+  // watcher only fires on that transition — a CLI already parented to init
+  // (containers, daemons) is left alone. The abort takes the same bounded
+  // interrupt path as SIGINT, so the session is still reclaimed.
+  const initialPpid = process.ppid;
+  const ppidWatch =
+    process.platform === "win32"
+      ? undefined
+      : setInterval(() => {
+          if (
+            !interrupt.signal.aborted &&
+            process.ppid === 1 &&
+            initialPpid !== 1
+          ) {
+            onInterrupt();
+          }
+        }, 1_000);
+  ppidWatch?.unref();
+
   // Budgets become absolute monotonic deadlines anchored at the run's start,
   // matching the RunDeadline contract downstream callers rely on.
   let deadline: RunDeadline | undefined;
@@ -516,6 +555,23 @@ async function main(): Promise<number> {
     };
   }
 
+  // The run's own phase bounds do not cover a stall outside them: a spec
+  // whose top-level evaluation blocks the loop synchronously, a body doing
+  // the same, or a report write that never returns all happen before the
+  // post-run exit watchdog exists. An enforcer in a worker thread — its own
+  // event loop, unreachable by a blocked main thread — owns the overall
+  // bound: it asks for the graceful interrupt first, then escalates to
+  // SIGKILL after a grace window sized for bounded teardown. Pending
+  // recovery claims are durable files, so a forced exit loses no tracking.
+  const overallInterruptInMs =
+    deadline === undefined
+      ? overallTimeoutMs
+      : Math.max(0, deadline.recoveryDeadlineMs - monotonicNowMs()) + EXIT_GRACE_MS;
+  const disarmOverall = armOverallEnforcer(
+    overallInterruptInMs,
+    overallInterruptInMs + killGraceMs,
+  );
+
   let summary;
   try {
     summary = await run({
@@ -526,13 +582,18 @@ async function main(): Promise<number> {
   } finally {
     process.off("SIGINT", onInterrupt);
     process.off("SIGTERM", onInterrupt);
+    if (ppidWatch !== undefined) {
+      clearInterval(ppidWatch);
+    }
+    // The post-run exit watchdog below takes over from here.
+    disarmOverall();
   }
   process.stdout.write(`${formatRun(summary)}\n`);
   // The one-shot contract ends at process exit, not at the printed report
   // (issue #201): a healthy run drains the event loop within a short grace.
   // Deferred recovery is already bounded by the run's recovery deadline, so
   // the watchdog waits past it rather than flagging work still in flight.
-  const exitGraceMs = 2_000;
+  const exitGraceMs = EXIT_GRACE_MS;
   const watchdogDelayMs =
     deadline === undefined
       ? exitGraceMs
@@ -666,6 +727,76 @@ async function createFakeTransport(): Promise<FakeAfterEffectsTransport> {
   // only meaningful in this repository's own tests.
   const { FakeAfterEffectsTransport } = await import("@ido-bata/ae-a8n/testing");
   return new FakeAfterEffectsTransport();
+}
+
+/** Grace added past a deadline-derived bound before the enforcer interrupts. */
+const EXIT_GRACE_MS = 2_000;
+
+/**
+ * Last-resort bound on the whole invocation when no `--deadline-*` budgets
+ * are given. The in-run phase bounds (spec load, launch, body, drain,
+ * teardown) compose a finite but input-dependent total, so this is a
+ * liveness bound for pathological stalls — not a test budget. Harnesses
+ * that need a different value set `AE_TEST_OVERALL_TIMEOUT_MS`.
+ */
+const DEFAULT_OVERALL_TIMEOUT_MS = 30 * 60_000;
+
+/**
+ * How long the enforcer waits after asking for the graceful interrupt
+ * before it escalates to SIGKILL. Sized to outlast one bounded teardown
+ * (default `timeoutMs` + 30s margin) plus launch-settlement slack; a run
+ * that cannot unwind inside it is not going to.
+ */
+const DEFAULT_KILL_GRACE_MS = 300_000;
+
+/** Reads a positive-millisecond environment override, or reports the error. */
+function envDurationMs(
+  name: string,
+): { readonly value?: number; readonly error?: string } {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") {
+    return {};
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    return { error: `${name} must be a positive number of milliseconds` };
+  }
+  return { value };
+}
+
+/**
+ * The overall-run enforcer (issue #201). A worker thread has its own event
+ * loop, so its timers fire even while the main thread is synchronously
+ * blocked inside spec evaluation, a test body, or a report write — the
+ * cases every in-process watchdog is blind to. At `interruptInMs` it sends
+ * the process SIGINT (the same graceful path as a terminal Ctrl-C); at
+ * `killAtMs` it reports and sends SIGKILL. Durable recovery claims live in
+ * files, so a forced exit forfeits no tracking state. The worker is unref'd
+ * and terminated on the normal path.
+ */
+function armOverallEnforcer(interruptInMs: number, killAtMs: number): () => void {
+  const worker = new Worker(
+    `const { workerData } = require("node:worker_threads");
+const fs = require("node:fs");
+const { interruptInMs, killAtMs, pid } = workerData;
+setTimeout(() => {
+  try { process.kill(pid, "SIGINT"); } catch {}
+}, Math.max(0, interruptInMs));
+setTimeout(() => {
+  try {
+    fs.writeSync(2, "ae-test: the overall run bound was exceeded; forcing exit\\n");
+    process.kill(pid, "SIGKILL");
+  } catch {}
+}, Math.max(0, killAtMs));`,
+    {
+      eval: true,
+      workerData: { interruptInMs, killAtMs, pid: process.pid },
+    },
+  );
+  worker.unref();
+  return () => {
+    void worker.terminate();
+  };
 }
 
 main()

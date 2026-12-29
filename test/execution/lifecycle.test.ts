@@ -1401,6 +1401,11 @@ describe("a spec that fails to load", () => {
 
 describe("a body that outlives its context", () => {
   it("has every handle revoked, writes nothing, and lets the next test run", async () => {
+    // Same ordering contract as the held-methods spec below: the preamble
+    // must park the body before the budget expires, and the probe must fire
+    // after revocation but inside the drain window.
+    const BODY_TIMEOUT_MS = 1_500;
+    const LATE_CALL_DELAY_MS = BODY_TIMEOUT_MS + 400;
     const file = writeSpec(
       "zombie.spec.ts",
       `
@@ -1436,7 +1441,7 @@ test("times out with work left behind", async ({ ae, fixture, expectFrame, testI
     attempt("expectation", () => late.expectation.toMatchSnapshot("late"));
     attempt("expect", () => expect(1).toBe(1));
     late.attachPath = join(testInfo.outputDir, "late.txt");
-  }, 150);
+  }, ${LATE_CALL_DELAY_MS});
   await new Promise(() => {});
 });
 test("the next test runs clean", async () => {
@@ -1457,7 +1462,7 @@ test("the next test runs clean", async () => {
     );
 
     const summary = await run(
-      options(file, { drainTimeoutMs: 400, timeoutMs: 100 }),
+      options(file, { drainTimeoutMs: 1_500, timeoutMs: BODY_TIMEOUT_MS }),
     );
 
     const [first, second] = summary.results;
@@ -1520,6 +1525,13 @@ test("the next test observes the refusal", async () => {
   it("refuses method references the body captured before the timeout", async () => {
     const baselineDir = mkdtempSync(join(tmpdir(), "ae-test-baselines-"));
     extraDirs.push(baselineDir);
+    // The body must reach its never-settling park before the budget expires,
+    // and the late-call probe must fire after revocation but inside the drain
+    // window. Both orderings are wall-clock races on a loaded runner, so the
+    // budget is sized far above the fake-host preamble and the probe delay is
+    // derived from it rather than picked independently.
+    const BODY_TIMEOUT_MS = 1_500;
+    const LATE_CALL_DELAY_MS = BODY_TIMEOUT_MS + 400;
     const file = writeSpec(
       "held-methods.spec.ts",
       `
@@ -1561,7 +1573,7 @@ test("captures methods, then outlives its budget", async ({ ae, fixture, expectF
     attempt("renderFrame", () => held.renderFrame(9));
     attempt("setParameter", () => held.setParameter(1));
     attempt("matchSnapshot", () => held.matchSnapshot("held-baseline"));
-  }, 150);
+  }, ${LATE_CALL_DELAY_MS});
   await new Promise(() => {});
 });
 test("the observer checks the refusals and the evidence", async () => {
@@ -1577,8 +1589,11 @@ test("the observer checks the refusals and the evidence", async () => {
       options(file, {
         baselineDir,
         updateSnapshots: true,
-        drainTimeoutMs: 400,
-        timeoutMs: 100,
+        // The drain must still be open when the probe fires: it is scheduled
+        // BODY_TIMEOUT_MS + 400 after the preamble parks the body, so the
+        // drain window needs to comfortably outlast that delay.
+        drainTimeoutMs: 1_500,
+        timeoutMs: BODY_TIMEOUT_MS,
       }),
     );
 
@@ -1819,5 +1834,184 @@ test("slow", async ({ ae }) => { await ae.version(); await new Promise((r) => se
     // The in-flight test has no result at all: absence is the honest
     // record, not a fabricated pass or failure.
     expect(report.results.find((r) => r.title === "slow")).toBeUndefined();
+  }, 40_000);
+});
+
+/**
+ * The overall-run enforcer as a real process (issue #201): the built CLI is
+ * bounded by `AE_TEST_OVERALL_TIMEOUT_MS` / `AE_TEST_OVERALL_KILL_GRACE_MS`
+ * even for stalls the in-run deadlines cannot see — a synchronous block in
+ * spec evaluation or a test body freezes the main thread's timers, and only
+ * the worker-thread enforcer still fires. Parent loss takes the same
+ * interrupt path through the ppid watcher. No After Effects is involved.
+ */
+(POSIX ? describe : describe.skip)("overall bound (real process)", () => {
+  const children: ChildProcess[] = [];
+
+  afterEach(() => {
+    for (const child of children.splice(0)) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+  });
+
+  function spawnCli(
+    spec: string,
+    env: Record<string, string> = {},
+  ): ChildProcess {
+    const child = spawn(
+      process.execPath,
+      [
+        CLI,
+        "--fake-host",
+        "--results-dir",
+        resultsDir,
+        "--projects-dir",
+        projectDir,
+        "--timeout",
+        "30000",
+        spec,
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...env },
+      },
+    );
+    children.push(child);
+    return child;
+  }
+
+  function exited(child: ChildProcess) {
+    return new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolvePromise) =>
+        child.once("exit", (code, signal) => resolvePromise({ code, signal })),
+    );
+  }
+
+  it("interrupts a run that outlives the overall bound", async () => {
+    const spec = writeSpec(
+      "overall-async.spec.ts",
+      `test("sleeps past every bound", async () => { await new Promise((r) => setTimeout(r, 60000)); });\n`,
+    );
+    const child = spawnCli(spec, {
+      AE_TEST_OVERALL_TIMEOUT_MS: "1200",
+      AE_TEST_OVERALL_KILL_GRACE_MS: "30000",
+    });
+    const began = Date.now();
+    const { code, signal } = await exited(child);
+    // The graceful tier fired: SIGINT reached a live loop, the run was
+    // interrupted and finalized rather than killed outright.
+    expect(signal).toBeNull();
+    expect(code).toBe(130);
+    expect(Date.now() - began).toBeLessThan(20_000);
+    expect(readReport().results[0]?.status).toBe("interrupted");
+  }, 40_000);
+
+  it("SIGKILLs a spec whose evaluation blocks the loop synchronously", async () => {
+    const spec = writeSpec(
+      "overall-sync.spec.ts",
+      `while (true) {}\ntest("never registered", async () => {});\n`,
+    );
+    const child = spawnCli(spec, {
+      AE_TEST_OVERALL_TIMEOUT_MS: "1200",
+      AE_TEST_OVERALL_KILL_GRACE_MS: "800",
+    });
+    const began = Date.now();
+    const { signal } = await exited(child);
+    // SIGINT cannot be handled while the loop is blocked; the escalation
+    // tier is what ends this process.
+    expect(signal).toBe("SIGKILL");
+    expect(Date.now() - began).toBeLessThan(15_000);
+  }, 40_000);
+
+  it("SIGKILLs a test body that blocks the loop synchronously", async () => {
+    const spec = writeSpec(
+      "overall-body-sync.spec.ts",
+      `test("blocks forever", async () => { while (true) {} });\n`,
+    );
+    const child = spawnCli(spec, {
+      AE_TEST_OVERALL_TIMEOUT_MS: "1200",
+      AE_TEST_OVERALL_KILL_GRACE_MS: "800",
+    });
+    const began = Date.now();
+    const { signal } = await exited(child);
+    expect(signal).toBe("SIGKILL");
+    expect(Date.now() - began).toBeLessThan(15_000);
+  }, 40_000);
+
+  it("exits normally without the enforcer firing", async () => {
+    const spec = writeSpec(
+      "overall-clean.spec.ts",
+      `test("quick", async ({ ae }) => { await ae.version(); expect(1).toBe(1); });\n`,
+    );
+    const child = spawnCli(spec, {
+      AE_TEST_OVERALL_TIMEOUT_MS: "60000",
+      AE_TEST_OVERALL_KILL_GRACE_MS: "60000",
+    });
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf-8");
+    });
+    const { code, signal } = await exited(child);
+    expect(signal).toBeNull();
+    expect(code).toBe(0);
+    expect(stderr).not.toContain("overall run bound");
+  }, 40_000);
+
+  it("stops when the parent process is gone", async () => {
+    // An intermediate parent spawns the CLI, stays alive long enough for the
+    // CLI to record its pid as the parent, then exits; the CLI is reparented
+    // to init and the ppid watcher takes the interrupt path. (If the parent
+    // exits before the CLI first reads process.ppid, the CLI starts already
+    // parented to init and the watcher is disarmed by design.)
+    const spec = writeSpec(
+      "orphan.spec.ts",
+      `test("sleeps", async () => { await new Promise((r) => setTimeout(r, 60000)); });\n`,
+    );
+    const parent = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const child = require("node:child_process").spawn(process.execPath, ${JSON.stringify([
+          CLI,
+          "--fake-host",
+          "--results-dir",
+          resultsDir,
+          "--projects-dir",
+          projectDir,
+          "--timeout",
+          "8000",
+          spec,
+        ])}, { stdio: "ignore" }).unref();
+setTimeout(() => process.exit(0), 2000);`,
+      ],
+      { stdio: "ignore" },
+    );
+    children.push(parent);
+    const parentExit = new Promise<void>((resolvePromise) =>
+      parent.once("exit", () => resolvePromise()),
+    );
+    await parentExit;
+    // The grandchild is now orphaned; poll the report for its interrupted
+    // result, which only the ppid watcher could have produced.
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      if (existsSync(join(resultsDir, "report.json"))) {
+        try {
+          if (readReport().results[0]?.status === "interrupted") {
+            return;
+          }
+        } catch {
+          // partial write; retry
+        }
+      }
+      if (Date.now() > deadline) {
+        throw new Error("orphaned CLI did not interrupt itself");
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    }
   }, 40_000);
 });

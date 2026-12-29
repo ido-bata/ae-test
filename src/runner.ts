@@ -51,7 +51,15 @@ import {
 } from "./fixture.js";
 import { RouteAdmissionError, RouteGate } from "./admission/route-gate.js";
 import { fixedSpec, runManaged } from "./admission/managed.js";
-import { DEFAULT_TIMEOUT_MS, clearRegistry, projectRelative, setDeclaringFile } from "./registry.js";
+import {
+  DEFAULT_TIMEOUT_MS,
+  clearRegistry,
+  projectRelative,
+  sealSpecModule,
+  setDeclaringFile,
+  setLoadGeneration,
+  specModuleContext,
+} from "./registry.js";
 import { InputExpectation } from "./expectations/input-expect.js";
 import { TimelineExpectation } from "./expectations/timeline-expect.js";
 import { createReadbackContext } from "./expectations/readback.js";
@@ -365,10 +373,17 @@ let loadGeneration = 0;
  */
 export async function loadTestFiles(files: readonly string[]): Promise<void> {
   loadGeneration += 1;
+  setLoadGeneration(loadGeneration);
   for (const file of files) {
     const absolute = resolve(file);
     setDeclaringFile(absolute);
-    await import(`${pathToFileURL(absolute).href}?run=${loadGeneration}`);
+    try {
+      await specModuleContext.run({ generation: loadGeneration, file: absolute }, () =>
+        import(`${pathToFileURL(absolute).href}?run=${loadGeneration}`),
+      );
+    } finally {
+      sealSpecModule(absolute);
+    }
   }
 }
 
@@ -403,23 +418,33 @@ async function loadSpecsIsolated(
   bounds: SpecLoadBounds,
 ): Promise<SpecLoadError[]> {
   loadGeneration += 1;
+  setLoadGeneration(loadGeneration);
   const errors: SpecLoadError[] = [];
+  // The first file is always attempted even when the caller's wait has
+  // already expired: its registration is what the run's expired-deadline
+  // classification (per-test RunDeadlineError) is computed from — without
+  // it the report would be silently empty instead of honestly typed. Every
+  // file after that is new work that cannot execute inside the deadline,
+  // so once one import has been attempted and the wait is spent, no
+  // further spec module starts importing.
+  let importAttempted = false;
   for (const file of files) {
     if (bounds.signal?.aborted === true) {
       break;
     }
     const absolute = resolve(file);
     setDeclaringFile(absolute);
-    // The tighter of the per-file bound and the run's caller deadline:
-    // loading is part of the caller's wait, not a phase the deadline
-    // resets for. An already-expired caller deadline is different: the
-    // run is judged at the launch boundary (RunDeadlineError), so specs
-    // still load — bounded by the per-file timeout alone — or a fast
-    // import would be misreported as a load failure.
+    // Loading is part of the caller's wait: once the caller deadline has
+    // expired, no further spec module may even start importing — a slow
+    // import must not slip work past the deadline the run already reported
+    // against. Remaining files simply never enter this run.
     const callerRemainingMs =
       bounds.callerWaitAtMs === undefined
         ? Number.POSITIVE_INFINITY
         : bounds.callerWaitAtMs - monotonicNowMs();
+    if (callerRemainingMs <= 0 && importAttempted) {
+      break;
+    }
     const boundMs =
       callerRemainingMs > 0
         ? Math.min(bounds.timeoutMs, callerRemainingMs)
@@ -431,14 +456,15 @@ async function loadSpecsIsolated(
       });
       continue;
     }
-    const importing = import(`${pathToFileURL(absolute).href}?run=${loadGeneration}`);
+    importAttempted = true;
+    const importing = specModuleContext.run(
+      { generation: loadGeneration, file: absolute },
+      () => import(`${pathToFileURL(absolute).href}?run=${loadGeneration}`),
+    );
     // The import cannot be cancelled. If the bound expires first, keep a
     // handler attached so a late rejection is never unhandled. A module
-    // that resolves after its bound can still register `test()` calls —
-    // attributed to whichever file is loading at that moment, the same
-    // honest-limitation class as a body that keeps running past its
-    // timeout (`bodyStillRunning`); they are not part of this file's
-    // load failure and are not excluded here.
+    // that resolves after its bound can still run `test()` calls — the
+    // registry drops them because this module instance is sealed below.
     let timer: NodeJS.Timeout | undefined;
     let onAbort: () => void = () => {};
     const interrupted = new Promise<"aborted">((resolvePromise) => {
@@ -474,6 +500,10 @@ async function loadSpecsIsolated(
         clearTimeout(timer);
       }
       bounds.signal?.removeEventListener("abort", onAbort);
+      // However the import ended — resolved, rejected, expired, aborted —
+      // this module instance's registration window is closed. A detached
+      // continuation calling test() later is dropped by the registry.
+      sealSpecModule(absolute);
     }
   }
   return errors;
