@@ -20,8 +20,32 @@ export const ROUTE_RUNNER_FAKE_HOST = "runner-fake-host";
 export const ROUTE_RUNNER_REAL_HOST = "runner-real-host";
 /** Consumer example that drives the real host, including GUI activation. */
 export const ROUTE_EXAMPLE_REAL_HOST = "example-real-host-consumer";
+/** ae-a8n's in-AE receiver transport (`transport.kind === "in-ae-receiver"`). */
+export const RECEIVER_TRANSPORT_KIND = "in-ae-receiver";
+export const ROUTE_RUNNER_RECEIVER = `transport:${RECEIVER_TRANSPORT_KIND}`;
 
 export type RouteResidual = "zero" | "present" | "unknown" | "not-applicable";
+
+/**
+ * Upstream recovery verdict for transports that own no OS process but can
+ * leave work unrecovered inside the host (issue #207). The fixture builds
+ * this from the live transport BEFORE close — `disconnect()` clears the
+ * quarantine and bound-instance state the verdict is read from — so the
+ * record describes the execution target the session actually bound to,
+ * not a later transport's opinion.
+ *
+ * - `instance`: the receiver instance `boundInstance()` reported; `null`
+ *   means the session never bound, so no verdict can be tied to a target.
+ * - `quarantine`: the transport's own unrecovered-job record, or `null`.
+ * - `requalified`: the result of the bounded `requalify()` attempt made
+ *   during teardown; `null` when no quarantine existed to resolve.
+ */
+export type ReceiverClosureVerdict = {
+  readonly transportKind: string;
+  readonly instance: string | null;
+  readonly quarantine: { readonly id: string; readonly reason: string } | null;
+  readonly requalified: boolean | null;
+};
 
 /**
  * Routes that own no OS process: closure has no population to verify.
@@ -104,8 +128,19 @@ export class RouteGate {
    *   this cannot be "zero"; it is "unknown" and quarantines the run
    *   until an operator reconciles with actual closure evidence.
    * - `undefined` (close threw) — "unknown".
+   *
+   * On the in-AE receiver route `quit` carries no information (the
+   * transport never quits a host it does not own); `recovery` — the
+   * upstream verdict captured before close — decides instead.
    */
-  closureResidual(routeId: string, quit: boolean | undefined): RouteResidual {
+  closureResidual(
+    routeId: string,
+    quit: boolean | undefined,
+    recovery?: ReceiverClosureVerdict,
+  ): RouteResidual {
+    if (routeId === ROUTE_RUNNER_RECEIVER) {
+      return this.#receiverResidual(recovery);
+    }
     if (quit === false) {
       return "present";
     }
@@ -113,6 +148,27 @@ export class RouteGate {
       return "unknown";
     }
     return OS_PROCESS_FREE_ROUTES.has(routeId) ? "not-applicable" : "unknown";
+  }
+
+  /**
+   * The in-AE receiver never quits a host it does not own, so `quit` is
+   * meaningless on this route: closure is proven only by the upstream
+   * verdict tied to the bound receiver instance (issue #207). A missing,
+   * mistargeted, quarantined-and-unrequalified, or unconfirmed verdict is
+   * "unknown" — the claim stays refused exactly like an unverifiable
+   * real-host closure.
+   */
+  #receiverResidual(verdict: ReceiverClosureVerdict | undefined): RouteResidual {
+    if (verdict === undefined) {
+      return "unknown";
+    }
+    if (verdict.transportKind !== RECEIVER_TRANSPORT_KIND || verdict.instance === null) {
+      return "unknown";
+    }
+    if (verdict.quarantine === null) {
+      return "zero";
+    }
+    return verdict.requalified === true ? "zero" : "unknown";
   }
 
   /**

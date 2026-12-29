@@ -14,6 +14,7 @@ import { statSync } from "node:fs";
 import { resolve } from "node:path";
 
 import type { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
+import type { HostTransport } from "@ido-bata/ae-a8n";
 
 import {
   CONFIG_FILE_NAME,
@@ -69,6 +70,16 @@ Options:
                           overrides config "installDir"
   --fake-host             Run against the in-repo fake After Effects host
                           instead of a real installation
+  --transport <kind>      Host transport selection; "in-ae-receiver" binds
+                          to a running After Effects through ae-a8n's
+                          product-bundled receiver plug-in (requires an
+                          ae-a8n build that exports InAeReceiverTransport)
+  --receiver-channel-dir <dir>   Receiver channel root for
+                          --transport in-ae-receiver
+  --receiver-instance <id>       Pin the session to one receiver instance
+  --receiver-ae-version <ver>    Pin the session to one AE version
+  --receiver-plugin-artifact <file>  A8NReceiver.artifact.json manifest the
+                          answering plug-in must attest to
   --conformance           Write conformance.json evidence beside report.json
   --capability-catalog <path>  ae-devtools catalog.json to validate capability IDs
   --source-sha <sha>      Git SHA of the code under test for the evidence record
@@ -99,6 +110,11 @@ type CliOptions = {
   hostScript?: string;
   installDir?: string;
   fakeHost?: boolean;
+  transport?: string;
+  receiverChannelDir?: string;
+  receiverInstance?: string;
+  receiverAeVersion?: string;
+  receiverPluginArtifact?: string;
   conformance?: boolean;
   capabilityCatalog?: string;
   sourceSha?: string;
@@ -147,6 +163,44 @@ function parse(argv: readonly string[]): Parsed {
       case "--fake-host":
         options.fakeHost = true;
         break;
+      case "--transport": {
+        const value = next();
+        if (value === undefined) return { files, options, error: "--transport needs a value" };
+        options.transport = value;
+        break;
+      }
+      case "--receiver-channel-dir": {
+        const value = next();
+        if (value === undefined) {
+          return { files, options, error: "--receiver-channel-dir needs a value" };
+        }
+        options.receiverChannelDir = value;
+        break;
+      }
+      case "--receiver-instance": {
+        const value = next();
+        if (value === undefined) {
+          return { files, options, error: "--receiver-instance needs a value" };
+        }
+        options.receiverInstance = value;
+        break;
+      }
+      case "--receiver-ae-version": {
+        const value = next();
+        if (value === undefined) {
+          return { files, options, error: "--receiver-ae-version needs a value" };
+        }
+        options.receiverAeVersion = value;
+        break;
+      }
+      case "--receiver-plugin-artifact": {
+        const value = next();
+        if (value === undefined) {
+          return { files, options, error: "--receiver-plugin-artifact needs a value" };
+        }
+        options.receiverPluginArtifact = value;
+        break;
+      }
       case "--update-snapshots":
         options.updateSnapshots = true;
         break;
@@ -291,6 +345,23 @@ async function main(): Promise<number> {
   }
   if (options.fakeHost === true && options.realHost === true) {
     process.stderr.write("--fake-host and --real-host are mutually exclusive\n");
+    return 2;
+  }
+  if (options.transport !== undefined && (options.fakeHost === true || options.realHost === true)) {
+    process.stderr.write("--transport is mutually exclusive with --fake-host and --real-host\n");
+    return 2;
+  }
+  if (options.transport !== undefined && options.transport !== "in-ae-receiver") {
+    process.stderr.write(`unknown --transport "${options.transport}"; supported: in-ae-receiver\n`);
+    return 2;
+  }
+  const receiverOnlyFlags =
+    options.receiverChannelDir !== undefined ||
+    options.receiverInstance !== undefined ||
+    options.receiverAeVersion !== undefined ||
+    options.receiverPluginArtifact !== undefined;
+  if (receiverOnlyFlags && options.transport !== "in-ae-receiver") {
+    process.stderr.write("--receiver-* options require --transport in-ae-receiver\n");
     return 2;
   }
   if (files.length > 0 && options.specs !== undefined) {
@@ -451,7 +522,14 @@ async function main(): Promise<number> {
   // every test would go green while proving nothing.
   const useFake =
     options.realHost === true ? false : options.fakeHost === true ? true : config.host === "fake";
-  const transport = useFake ? await createFakeTransport() : undefined;
+  let transport: HostTransport | undefined;
+  let fakeTransport: FakeAfterEffectsTransport | undefined;
+  if (options.transport === "in-ae-receiver") {
+    transport = await createReceiverTransport(options);
+  } else if (useFake) {
+    fakeTransport = await createFakeTransport();
+    transport = fakeTransport;
+  }
 
   const runOptions: RunOptions = {
     files: specFiles,
@@ -473,7 +551,12 @@ async function main(): Promise<number> {
       : { circuitBreaker: config.circuitBreaker }),
     ...(transport === undefined
       ? {}
-      : { transport, readback: fakeAppReadbackSource(transport) }),
+      : {
+          transport,
+          ...(fakeTransport === undefined
+            ? {}
+            : { readback: fakeAppReadbackSource(fakeTransport) }),
+        }),
     ...(options.conformance === true
       ? {
           conformance: {
@@ -727,6 +810,45 @@ async function createFakeTransport(): Promise<FakeAfterEffectsTransport> {
   // only meaningful in this repository's own tests.
   const { FakeAfterEffectsTransport } = await import("@ido-bata/ae-a8n/testing");
   return new FakeAfterEffectsTransport();
+}
+
+type ReceiverTransportConstructor = new (options?: {
+  channelDir?: string;
+  expectedInstance?: string;
+  expectedAeVersion?: string;
+  pluginArtifact?: string;
+}) => HostTransport;
+
+/**
+ * Builds the in-AE receiver transport from whatever ae-a8n the consumer
+ * installed (issue #207). The pinned dependency may predate the receiver;
+ * capability is detected on the module's own export so an older ae-a8n
+ * fails with a typed setup error instead of a deep import failure.
+ */
+async function createReceiverTransport(options: CliOptions): Promise<HostTransport> {
+  const mod = (await import("@ido-bata/ae-a8n")) as {
+    InAeReceiverTransport?: ReceiverTransportConstructor;
+  };
+  if (typeof mod.InAeReceiverTransport !== "function") {
+    throw new Error(
+      'transport "in-ae-receiver" needs an @ido-bata/ae-a8n build that exports ' +
+        "InAeReceiverTransport (ae-a8n #728 and later); the installed version does not",
+    );
+  }
+  return new mod.InAeReceiverTransport({
+    ...(options.receiverChannelDir === undefined
+      ? {}
+      : { channelDir: resolve(options.receiverChannelDir) }),
+    ...(options.receiverInstance === undefined
+      ? {}
+      : { expectedInstance: options.receiverInstance }),
+    ...(options.receiverAeVersion === undefined
+      ? {}
+      : { expectedAeVersion: options.receiverAeVersion }),
+    ...(options.receiverPluginArtifact === undefined
+      ? {}
+      : { pluginArtifact: resolve(options.receiverPluginArtifact) }),
+  });
 }
 
 /** Grace added past a deadline-derived bound before the enforcer interrupts. */

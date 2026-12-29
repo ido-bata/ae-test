@@ -62,6 +62,37 @@ The project assertions are not independent closure evidence: even
 verification. This example has been exercised against a fake host model
 only, not native AE.
 
+## Real After Effects — in-AE receiver
+
+`ae-test.receiver.config.json` + `real-host/receiver.spec.mjs` are the
+minimal receiver-route example (ae-test #207, ae-a8n #728–#730): a
+read-only round-trip (`version()`) against an already-running After
+Effects through ae-a8n's product-bundled receiver plug-in. The spec
+asserts `ownership().kind === "attached"` and never creates, saves, or
+discards project content — it is safe to point at a user's live AE.
+
+```bash
+npx ae-test --config ae-test.receiver.config.json \
+  --transport in-ae-receiver \
+  [--receiver-instance <id>] [--receiver-ae-version <ver>] \
+  [--receiver-channel-dir <dir>] [--receiver-plugin-artifact <file>]
+```
+
+The transport attaches; it never starts or quits After Effects. Closure
+is proven by the upstream verdict — bound instance, quarantine record,
+and a bounded `requalify()` — not by `quit`, and an unproven verdict
+keeps the route claim refused exactly like an unverifiable real-host
+closure.
+
+**Status:** the route record is `unknown` until verified-on-real-host
+evidence exists under ae-a8n #675, so admission currently refuses. The
+plug-in must also be built (`receiver/build.sh` in ae-a8n, needs
+`AE_SDK_ROOT`) and placed in the target AE's user plug-ins folder — a
+real placement change that requires explicit approval. The pinned
+`@ido-bata/ae-a8n` dependency may predate `InAeReceiverTransport`; the
+CLI detects the export and fails with a typed setup error rather than a
+deep import failure.
+
 ## Real After Effects — render smoke
 
 `ae-test.real.config.json` selects only `real-host/smoke.spec.mjs`. It

@@ -15,10 +15,13 @@ import { basename, dirname, join, resolve } from "node:path";
 import { AfterEffects, type HostTransport } from "@ido-bata/ae-a8n";
 
 import {
+  RECEIVER_TRANSPORT_KIND,
   RouteAdmissionError,
   RouteGate,
   ROUTE_RUNNER_FAKE_HOST,
   ROUTE_RUNNER_REAL_HOST,
+  ROUTE_RUNNER_RECEIVER,
+  type ReceiverClosureVerdict,
 } from "./admission/route-gate.js";
 import {
   acquireRouteClaim,
@@ -454,6 +457,13 @@ export class TestFixture {
     }
     let residual: "zero" | "present" | "unknown" | "not-applicable" = "unknown";
     try {
+      // Receiver-route closure is proven by the upstream verdict, not by
+      // `quit` (issue #207): capture quarantine/binding state BEFORE
+      // close, because disconnect() clears it, and give a quarantined
+      // transport a bounded requalify attempt inside this teardown's
+      // budget. This runs on the deferred-recovery path too — both call
+      // sites share fixture.teardown().
+      const recovery = await this.#receiverRecoveryVerdict(timeoutMs);
       const closeOptions = {
         unsavedChanges: this.#routeId === ROUTE_RUNNER_FAKE_HOST ? "discard" : "refuse",
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
@@ -462,8 +472,11 @@ export class TestFixture {
       // `quit: true` is the session's own report. Only the gate knows
       // whether this route owns an OS process whose closure still needs
       // independent verification — see RouteGate.closureResidual.
-      residual = this.#routeGate.closureResidual(this.#routeId, result.quit);
-      if (!result.quit) {
+      residual = this.#routeGate.closureResidual(this.#routeId, result.quit, recovery);
+      // The receiver route attaches to a host it does not own, so
+      // `quit: false` is the expected report there — the verdict, not
+      // the quit flag, decides closure (issue #207).
+      if (!result.quit && this.#routeId !== ROUTE_RUNNER_RECEIVER) {
         return {
           status: "failed",
           name: "HostLeftRunning",
@@ -497,6 +510,59 @@ export class TestFixture {
       // Residual or unverifiable closure quarantines the run's gate: an
       // unknown outcome never self-heals into re-admission.
       this.#routeGate.recordClosure(this.#routeId, residual);
+    }
+  }
+
+  /**
+   * Builds the upstream recovery verdict for the in-AE receiver route
+   * (issue #207), or `undefined` for every other transport. Duck-typed on
+   * purpose: the pinned ae-a8n may predate the receiver transport, and a
+   * transport that cannot expose quarantine/binding/requalify state
+   * produces no verdict — closure then stays "unknown" and fail-closed.
+   *
+   * A quarantined transport gets one bounded `requalify()` attempt inside
+   * the teardown budget: proven recovery (late result, terminal record,
+   * or receiver-generation loss) is what lets closure reach "zero".
+   * Anything else — refusal, timeout, a thrown probe — leaves the
+   * quarantine visible to the gate as "unknown".
+   */
+  async #receiverRecoveryVerdict(
+    timeoutMs: number | undefined,
+  ): Promise<ReceiverClosureVerdict | undefined> {
+    const transport = this.#options.transport;
+    if (transport === undefined || transport.kind !== RECEIVER_TRANSPORT_KIND) {
+      return undefined;
+    }
+    const probe = transport as unknown as {
+      quarantine?: () => { readonly id: string; readonly reason: string } | null;
+      requalify?: (timeoutMs?: number) => Promise<boolean>;
+      boundInstance?: () => string | null;
+    };
+    if (
+      typeof probe.quarantine !== "function" ||
+      typeof probe.requalify !== "function" ||
+      typeof probe.boundInstance !== "function"
+    ) {
+      return undefined;
+    }
+    try {
+      const quarantine = probe.quarantine();
+      let requalified: boolean | null = null;
+      if (quarantine !== null) {
+        const budget = Math.min(timeoutMs ?? 30_000, 30_000);
+        requalified = await probe.requalify(budget).then(
+          (value) => value,
+          () => false,
+        );
+      }
+      return {
+        transportKind: RECEIVER_TRANSPORT_KIND,
+        instance: probe.boundInstance(),
+        quarantine,
+        requalified,
+      };
+    } catch {
+      return undefined;
     }
   }
 
