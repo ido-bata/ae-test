@@ -20,7 +20,7 @@ import {
   type DeferredRecoveryWork,
 } from "./recovery/deferred.js";
 
-import type { AfterEffects, HostTransport } from "@ido-bata/ae-a8n";
+import type { AfterEffects, HostTransport, LaunchOptions } from "@ido-bata/ae-a8n";
 
 import { expect, expectFrame } from "./expectations/expect.js";
 import {
@@ -129,6 +129,12 @@ export type RunOptions = {
   readonly installDir?: string;
   /** Variables set inside the After Effects process before anything else runs. */
   readonly hostEnv?: Readonly<Record<string, string>>;
+  /**
+   * Session authorization grant forwarded to `AfterEffects.launch`.
+   * Required for privileged operations on attached routes (the in-AE
+   * receiver); ignored by owned sessions beyond trace recording.
+   */
+  readonly authorization?: LaunchOptions["authorization"];
   /** Called after each test, for progress output. */
   readonly onResult?: (result: TestResult) => void;
   /**
@@ -715,6 +721,9 @@ export async function runSuite(
       ...(options.hostEnv === undefined
         ? {}
         : { hostEnv: options.hostEnv }),
+      ...(options.authorization === undefined
+        ? {}
+        : { authorization: options.authorization }),
       onLaunchSettled: settlePendingRecovery,
       runId,
       routeGate,
@@ -928,6 +937,7 @@ type OneTestOptions = {
   hostScript?: string;
   installDir?: string;
   hostEnv?: Readonly<Record<string, string>>;
+  authorization?: LaunchOptions["authorization"];
   updateSnapshots: boolean;
   /**
    * Internal hook (Issue #150): fired once when this test's session launch
@@ -994,6 +1004,9 @@ async function runOne(
     ...(options.hostEnv === undefined
       ? {}
       : { hostEnv: options.hostEnv }),
+    ...(options.authorization === undefined
+      ? {}
+      : { authorization: options.authorization }),
     routeGate: options.routeGate,
     ...(options.pendingRecoveryDelegation === undefined
       ? {}

@@ -338,8 +338,9 @@ is given or the config says `"host": "fake"`; it comes from
 **Project config.** `ae-test.config.json` at the project root (or `--config
 <file>`) carries the options you would otherwise repeat: `specs` (glob
 patterns), `projectsDir`, `resultsDir`, `baselineDir`, `timeoutMs`, `grep`,
-`capabilities`, `host` (`"real"` | `"fake"`), `hostScript`, `installDir` and
-`hostEnv`. Precedence is per option: **CLI flag > config > default**.
+`capabilities`, `host` (`"real"` | `"fake"`), `hostScript`, `installDir`,
+`hostEnv` and `authorization`. Precedence is per option: **CLI flag >
+config > default**.
 Paths inside the config resolve against the config file's own directory, so
 `--config path/to/project/ae-test.config.json` works from anywhere. Unknown
 keys and wrong types are setup errors (exit 2), not warnings.
@@ -351,10 +352,14 @@ relative), then the defaults `**/*.spec.{ts,js,mjs}` under the project root.
 matches nothing exits 2 — a run that found no tests is never green.
 
 Programmatic use: `run({ files, resultsDir, baselineDir, projectsDir,
-timeoutMs, grep, capabilityFilter, updateSnapshots, transport, conformance })`
-resolves to a
-`RunSummary`; `formatRun` and `exitCodeFor` turn it into what the CLI prints
-and returns. `capabilityFilter` keeps only tests that declare at least one of
+timeoutMs, grep, capabilityFilter, updateSnapshots, transport, conformance,
+authorization })` resolves to a `RunSummary`; `formatRun` and
+`exitCodeFor` turn it into what the CLI prints and returns.
+`authorization` (or `--authorization '<json>'`) is the session grant
+forwarded to `AfterEffects.launch` — attached routes such as
+`--transport in-ae-receiver` need it for privileged operations like
+extension methods (`{"extensionMethods": true}` or a method-name list).
+`capabilityFilter` keeps only tests that declare at least one of
 the listed capability IDs.
 `conformance` is `{ host: "fake" | "real", catalogPath?, sourceSha?, runId?,
 outPath?, pluginBinaries?, sdkBinaries? }`; `buildConformanceReport` /

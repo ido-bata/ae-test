@@ -93,6 +93,33 @@ real placement change that requires explicit approval. The pinned
 CLI detects the export and fails with a typed setup error rather than a
 deep import failure.
 
+### Receiver verification example
+
+`ae-test.receiververify.config.json` + `real-host/verify.spec.mjs` +
+`real-host/verify-extension.mjs` exercise the full receiver contract on a
+live AE: extension round-trip, host-side exception and recovery,
+deadline-bound return on a wedged job, and the next job afterwards. The
+attached session needs an explicit authorization grant for extension
+methods — the config carries a method-scoped one:
+
+```json
+"authorization": { "extensionMethods": ["aeverify.ping", "aeverify.fail", "aeverify.sleep"] }
+```
+
+Build the host script first (generated `verify-host.jsx` is not
+committed):
+
+```bash
+npx ae-a8n extension build \
+  --extension real-host/verify-extension.mjs \
+  --out real-host/verify-host.jsx
+
+npx ae-test --config ae-test.receiververify.config.json \
+  --transport in-ae-receiver \
+  --receiver-plugin-artifact <A8NReceiver.artifact.json> \
+  --receiver-ae-version <internal version, e.g. 126.5>
+```
+
 ## Real After Effects — render smoke
 
 `ae-test.real.config.json` selects only `real-host/smoke.spec.mjs`. It
