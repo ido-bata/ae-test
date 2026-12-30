@@ -2,6 +2,7 @@
   "specs": ["real-host/verify.spec.mjs"],
   "host": "real",
   "hostScript": "real-host/verify-host.jsx",
+  "installDir": "/Applications/Adobe After Effects 2026",
   "authorization": {
     "extensionMethods": ["aeverify.ping", "aeverify.fail", "aeverify.sleep"]
   },

@@ -67,7 +67,8 @@ Options:
   --host-script <file>    Host script built by "ae-a8n extension build", so a
                           project's own static host methods can be called
   --install-dir <dir>     Explicit After Effects installation directory;
-                          overrides config "installDir"
+                          overrides config "installDir"; also pins the
+                          in-AE receiver route's process census (#211)
   --authorization <json>  Session authorization grant as a JSON object, e.g.
                           '{"extensionMethods":true}'; required for
                           privileged operations on attached routes such as
@@ -549,7 +550,7 @@ async function main(): Promise<number> {
   let transport: HostTransport | undefined;
   let fakeTransport: FakeAfterEffectsTransport | undefined;
   if (options.transport === "in-ae-receiver") {
-    transport = await createReceiverTransport(options);
+    transport = await createReceiverTransport(options, installDir);
   } else if (useFake) {
     fakeTransport = await createFakeTransport();
     transport = fakeTransport;
@@ -842,6 +843,7 @@ type ReceiverTransportConstructor = new (options?: {
   expectedInstance?: string;
   expectedAeVersion?: string;
   pluginArtifact?: string;
+  aeInstallDir?: string;
 }) => HostTransport;
 
 /**
@@ -850,7 +852,10 @@ type ReceiverTransportConstructor = new (options?: {
  * capability is detected on the module's own export so an older ae-a8n
  * fails with a typed setup error instead of a deep import failure.
  */
-async function createReceiverTransport(options: CliOptions): Promise<HostTransport> {
+async function createReceiverTransport(
+  options: CliOptions,
+  installDir: string | undefined,
+): Promise<HostTransport> {
   const mod = (await import("@ido-bata/ae-a8n")) as {
     InAeReceiverTransport?: ReceiverTransportConstructor;
   };
@@ -873,6 +878,13 @@ async function createReceiverTransport(options: CliOptions): Promise<HostTranspo
     ...(options.receiverPluginArtifact === undefined
       ? {}
       : { pluginArtifact: resolve(options.receiverPluginArtifact) }),
+    // The attached route binds channel.json's target to the ONE After
+    // Effects process the install census proves is running (#746). Without
+    // the pin, resolveInstall picks the newest install on the machine —
+    // with AE 2026 and 2027 both present it censuses the wrong install,
+    // finds no candidate, and the launch times out on a heartbeat that
+    // can never arrive (#211).
+    ...(installDir === undefined ? {} : { aeInstallDir: installDir }),
   });
 }
 
