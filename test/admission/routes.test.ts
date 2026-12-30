@@ -293,6 +293,42 @@ describe("RouteGate quarantine", () => {
     expect(() => gate.admit(ROUTE_RUNNER_RECEIVER)).toThrow(/quarantined/);
   });
 
+  it("prefers the durable post-close closure verdict over the pre-close snapshot (#740)", () => {
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_RECEIVER, "qualified")));
+    const verdict = {
+      transportKind: "in-ae-receiver",
+      instance: "receiver-1",
+      quarantine: null,
+      requalified: null,
+    } as const;
+    // Only "clean" is zero — the false-zero was reading
+    // `quarantine() === null` while a job was still in flight.
+    expect(
+      gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+        ...verdict,
+        closure: "clean",
+      }),
+    ).toBe("zero");
+    for (const closure of ["in-flight", "quarantined", "unresolved", "unreadable"]) {
+      expect(
+        gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+          ...verdict,
+          closure,
+        }),
+      ).toBe("unknown");
+    }
+    // Durable evidence outranks even a proven pre-close requalification:
+    // a job the ledger still cannot resolve stays unknown.
+    expect(
+      gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+        ...verdict,
+        quarantine: { id: "job-1", reason: "in-flight job unrecovered" },
+        requalified: true,
+        closure: "unresolved",
+      }),
+    ).toBe("unknown");
+  });
+
   it("reconcile requires closure evidence and records what it was conditioned on", () => {
     const gate = new RouteGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
     gate.recordClosure(ROUTE_RUNNER_FAKE_HOST, "present");

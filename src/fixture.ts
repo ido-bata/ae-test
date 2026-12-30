@@ -472,7 +472,15 @@ export class TestFixture {
       // `quit: true` is the session's own report. Only the gate knows
       // whether this route owns an OS process whose closure still needs
       // independent verification — see RouteGate.closureResidual.
-      residual = this.#routeGate.closureResidual(this.#routeId, result.quit, recovery);
+      // The receiver verdict gains the transport's durable post-close
+      // closure read (ae-a8n #740): an in-flight or unresolved job is
+      // "unknown", never the false-zero `quarantine() === null` gave.
+      const closure = this.#receiverClosureKind();
+      const verdict =
+        recovery === undefined
+          ? undefined
+          : { ...recovery, ...(closure === undefined ? {} : { closure }) };
+      residual = this.#routeGate.closureResidual(this.#routeId, result.quit, verdict);
       // The receiver route attaches to a host it does not own, so
       // `quit: false` is the expected report there — the verdict, not
       // the quit flag, decides closure (issue #207).
@@ -563,6 +571,33 @@ export class TestFixture {
       };
     } catch {
       return undefined;
+    }
+  }
+
+  /**
+   * The transport's durable post-close closure verdict (ae-a8n #740),
+   * read after `session.close()` so it reflects the ledger, not the
+   * pre-close snapshot. `undefined` only when the transport predates
+   * the API — the gate then falls back to the legacy quarantine read.
+   * A present-but-unreadable verdict reports `"unreadable"`, which the
+   * gate treats as "unknown" rather than silently falling back.
+   */
+  #receiverClosureKind(): string | undefined {
+    const transport = this.#options.transport;
+    if (transport === undefined || transport.kind !== RECEIVER_TRANSPORT_KIND) {
+      return undefined;
+    }
+    const probe = transport as unknown as {
+      closureVerdict?: () => { readonly kind?: unknown };
+    };
+    if (typeof probe.closureVerdict !== "function") {
+      return undefined;
+    }
+    try {
+      const verdict = probe.closureVerdict();
+      return typeof verdict?.kind === "string" ? verdict.kind : "unreadable";
+    } catch {
+      return "unreadable";
     }
   }
 
