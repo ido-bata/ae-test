@@ -497,10 +497,20 @@ export class TestFixture {
       // closure read (ae-a8n #740): an in-flight or unresolved job is
       // "unknown", never the false-zero `quarantine() === null` gave.
       const closure = this.#receiverClosureKind();
+      const ownedResidual = await this.#receiverOwnedResidual(
+        recovery,
+        timeoutMs,
+      );
       const verdict =
         recovery === undefined
           ? undefined
-          : { ...recovery, ...(closure === undefined ? {} : { closure }) };
+          : {
+              ...recovery,
+              ...(closure === undefined ? {} : { closure }),
+              ...(recovery.ownedPids === undefined
+                ? {}
+                : { ownedResidual }),
+            };
       residual = this.#routeGate.closureResidual(this.#routeId, result.quit, verdict);
       // The receiver route attaches to a host it does not own, so
       // `quit: false` is the expected report there — the verdict, not
@@ -566,6 +576,8 @@ export class TestFixture {
       quarantine?: () => { readonly id: string; readonly reason: string } | null;
       requalify?: (timeoutMs?: number) => Promise<boolean>;
       boundInstance?: () => string | null;
+      ownedProcess?: () => { readonly pid?: unknown } | null;
+      ownedWatchdog?: () => { readonly pid?: unknown } | null;
     };
     if (
       typeof probe.quarantine !== "function" ||
@@ -573,6 +585,30 @@ export class TestFixture {
       typeof probe.boundInstance !== "function"
     ) {
       return undefined;
+    }
+    // Owned-route OS resources (#730/#207): capture the pids the
+    // transport claims to own BEFORE close — after disconnect the
+    // transport clears them, so this is the only chance to name them.
+    // Absent APIs (ae-a8n predating #742/#748) yield no field and the
+    // gate applies its legacy reading.
+    let ownedPids: number[] | undefined;
+    if (
+      typeof probe.ownedProcess === "function" ||
+      typeof probe.ownedWatchdog === "function"
+    ) {
+      const pids = new Set<number>();
+      try {
+        const owned = probe.ownedProcess?.();
+        const watchdog = probe.ownedWatchdog?.();
+        for (const pid of [owned?.pid, watchdog?.pid]) {
+          if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) {
+            pids.add(pid);
+          }
+        }
+      } catch {
+        // A throwing probe is "unknown", handled below via ownedPids.
+      }
+      ownedPids = [...pids];
     }
     try {
       const quarantine = probe.quarantine();
@@ -589,10 +625,46 @@ export class TestFixture {
         instance: probe.boundInstance(),
         quarantine,
         requalified,
+        ...(ownedPids === undefined ? {} : { ownedPids }),
       };
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Post-close liveness check for the owned pids the verdict captured
+   * (#730/#207): a clean ledger says nothing about the spawned AE
+   * process or its watchdog. Every pid must be proven dead — the OS
+   * `kill(pid, 0)` probe, not the transport's own report. The watchdog
+   * exits on its own schedule after close, so the check gets a bounded
+   * poll inside the teardown budget. Any pid still alive is "present";
+   * a probe that cannot answer is "unknown".
+   */
+  async #receiverOwnedResidual(
+    verdict: ReceiverClosureVerdict | undefined,
+    timeoutMs: number | undefined,
+  ): Promise<"gone" | "present" | "unknown"> {
+    const pids = verdict?.ownedPids;
+    if (pids === undefined || pids.length === 0) return "gone";
+    const deadline = Date.now() + Math.min(timeoutMs ?? 5_000, 5_000);
+    const alive = new Set(pids);
+    while (alive.size > 0) {
+      for (const pid of [...alive]) {
+        try {
+          process.kill(pid, 0);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+            alive.delete(pid);
+          } else {
+            return "unknown";
+          }
+        }
+      }
+      if (alive.size === 0 || Date.now() >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return alive.size === 0 ? "gone" : "present";
   }
 
   /**

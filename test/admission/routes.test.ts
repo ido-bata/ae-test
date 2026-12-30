@@ -131,9 +131,10 @@ describe("parseRouteRecord", () => {
 describe("the shipped route record", () => {
   const gate = RouteGate.bundled();
 
-  it("qualifies only the in-process fake host", () => {
+  it("qualifies only the in-process fake host and the in-AE receiver", () => {
     // Admitting is exercised through run(); a qualified route does not throw.
     expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).not.toThrow();
+    expect(() => gate.admit(ROUTE_RUNNER_RECEIVER)).not.toThrow();
   });
 
   it("denies the real-host route (NOT_RUN) and every GUI/input route", () => {
@@ -142,7 +143,6 @@ describe("the shipped route record", () => {
       "example-real-host-consumer",
       "gui-backend",
       "foreground-input",
-      ROUTE_RUNNER_RECEIVER,
       "transport:never-seen",
     ]) {
       expect(() => gate.admit(id)).toThrow(RouteAdmissionError);
@@ -497,8 +497,20 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
     hostPid() {
       return this.#inner.hostPid();
     }
+    ownedPid: number | null = null;
+    watchdogPid: number | null = null;
+
     ownedProcess() {
-      return this.#inner.ownedProcess();
+      if (this.ownedPid === null) return null;
+      return {
+        pid: this.ownedPid,
+        startedAt: 1_767_225_600_000,
+        executable: "/fake/After Effects",
+      };
+    }
+    ownedWatchdog() {
+      if (this.watchdogPid === null) return null;
+      return { pid: this.watchdogPid };
     }
     attestation() {
       return this.#inner.attestation();
@@ -546,5 +558,38 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
     expect(summary.results[0]?.status).toBe("failed");
     expect(summary.results[0]?.failure?.name).toBe("HostNotOwnedError");
     expect(summary.results[0]?.failure?.ownership?.kind).toBe("unknown");
+  });
+
+  it("verifies owned pids are dead after close (#730/#207)", async () => {
+    const spec = writeSpec("receiver-owned-gone.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.ownedPid = 999_999; // never a live pid: kill(pid, 0) -> ESRCH
+    transport.watchdogPid = 999_998;
+    const summary = await run(receiverOptions(spec, transport));
+    expect(summary.results[0]?.status).toBe("passed");
+    expect(summary.results[0]?.cleanup?.status).toBe("ok");
+  });
+
+  it("quarantines when an owned pid survives close (#730/#207)", async () => {
+    const spec = writeSpec("receiver-owned-alive.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.ownedPid = process.pid; // provably alive
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_RECEIVER, "qualified")));
+    const summary = await run(
+      options(spec, { transport, routeGate: gate }),
+    );
+    expect(summary.results[0]?.cleanup?.status).toBe("failed");
+    expect(gate.quarantined).toBeDefined();
+    clearRegistry();
+    const spec2 = writeSpec("receiver-owned-retry.spec.ts", PASSING_SPEC);
+    const second = await run(
+      options(spec2, {
+        transport: new ReceiverKindTransport(),
+        routeGate: gate,
+      }),
+    );
+    expect(second.results[0]?.failure?.name).toBe("RouteAdmissionError");
+    expect(second.results[0]?.failure?.admission?.reason).toContain("quarantined");
+    gate.reconcile("operator verified the owned pid exited");
   });
 });
