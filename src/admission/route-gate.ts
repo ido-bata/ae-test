@@ -45,6 +45,14 @@ export type RouteResidual = "zero" | "present" | "unknown" | "not-applicable";
  *   "unknown" — an in-flight job is exactly the false-zero this field
  *   exists to kill. Absent on ae-a8n builds that predate the API, in
  *   which case the legacy `quarantine`-only reading applies.
+ * - `ownedPids`: the OS processes the transport reported owning BEFORE
+ *   close (`ownedProcess()`/`ownedWatchdog()`, ae-a8n #742/#748), or
+ *   absent when the transport predates those APIs. A clean ledger says
+ *   nothing about these: the owned AE process, its watchdog, and any
+ *   helper must independently verify gone (#730/#207).
+ * - `ownedResidual`: the post-close liveness check of `ownedPids` —
+ *   `"gone"` only when every pid is proven dead; `"present"` or
+ *   `"unknown"` keeps the claim refused.
  */
 export type ReceiverClosureVerdict = {
   readonly transportKind: string;
@@ -52,6 +60,8 @@ export type ReceiverClosureVerdict = {
   readonly quarantine: { readonly id: string; readonly reason: string } | null;
   readonly requalified: boolean | null;
   readonly closure?: string;
+  readonly ownedPids?: readonly number[];
+  readonly ownedResidual?: "gone" | "present" | "unknown";
 };
 
 /**
@@ -170,6 +180,17 @@ export class RouteGate {
       return "unknown";
     }
     if (verdict.transportKind !== RECEIVER_TRANSPORT_KIND || verdict.instance === null) {
+      return "unknown";
+    }
+    // Owned-route OS resources (#730/#207): a clean ledger verdict says
+    // nothing about the spawned AE process or its watchdog. When the
+    // transport reported owned pids, every one must verify dead after
+    // close — "present" or "unknown" keeps the claim refused.
+    if (
+      verdict.ownedPids !== undefined &&
+      verdict.ownedPids.length > 0 &&
+      verdict.ownedResidual !== "gone"
+    ) {
       return "unknown";
     }
     // Durable post-close evidence (ae-a8n #740) outranks the pre-close
