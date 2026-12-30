@@ -14,7 +14,7 @@ import { statSync } from "node:fs";
 import { resolve } from "node:path";
 
 import type { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
-import type { HostTransport } from "@ido-bata/ae-a8n";
+import type { HostTransport, LaunchOptions } from "@ido-bata/ae-a8n";
 
 import {
   CONFIG_FILE_NAME,
@@ -68,6 +68,11 @@ Options:
                           project's own static host methods can be called
   --install-dir <dir>     Explicit After Effects installation directory;
                           overrides config "installDir"
+  --authorization <json>  Session authorization grant as a JSON object, e.g.
+                          '{"extensionMethods":true}'; required for
+                          privileged operations on attached routes such as
+                          --transport in-ae-receiver; overrides config
+                          "authorization"
   --fake-host             Run against the in-repo fake After Effects host
                           instead of a real installation
   --transport <kind>      Host transport selection; "in-ae-receiver" binds
@@ -109,6 +114,7 @@ type CliOptions = {
   updateSnapshots?: boolean;
   hostScript?: string;
   installDir?: string;
+  authorization?: LaunchOptions["authorization"];
   fakeHost?: boolean;
   transport?: string;
   receiverChannelDir?: string;
@@ -281,6 +287,23 @@ function parse(argv: readonly string[]): Parsed {
           return { files, options, error: "--install-dir needs a path value" };
         }
         options.installDir = value;
+        break;
+      }
+      case "--authorization": {
+        const value = next();
+        if (value === undefined) {
+          return { files, options, error: "--authorization needs a JSON object value" };
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(value);
+        } catch {
+          return { files, options, error: "--authorization must be a JSON object" };
+        }
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          return { files, options, error: "--authorization must be a JSON object" };
+        }
+        options.authorization = parsed;
         break;
       }
       case "--conformance":
@@ -515,6 +538,7 @@ async function main(): Promise<number> {
     options.installDir === undefined ? undefined : resolve(options.installDir),
     cfgPath(config.installDir),
   );
+  const authorization = pick(options.authorization, config.authorization);
 
   // The fake host is opt-in and explicit at every level: a CLI flag, a
   // config "host", or nothing — and nothing means real. Silently substituting
@@ -546,6 +570,7 @@ async function main(): Promise<number> {
     ...(config.hostEnv === undefined
       ? {}
       : { hostEnv: config.hostEnv }),
+    ...(authorization === undefined ? {} : { authorization }),
     ...(config.circuitBreaker === undefined
       ? {}
       : { circuitBreaker: config.circuitBreaker }),

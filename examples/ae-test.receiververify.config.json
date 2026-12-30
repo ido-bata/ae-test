@@ -1,0 +1,10 @@
+{
+  "specs": ["real-host/verify.spec.mjs"],
+  "host": "real",
+  "hostScript": "real-host/verify-host.jsx",
+  "authorization": {
+    "extensionMethods": ["aeverify.ping", "aeverify.fail", "aeverify.sleep"]
+  },
+  "resultsDir": ".ae-test-results/receiver-verify",
+  "projectsDir": "."
+}

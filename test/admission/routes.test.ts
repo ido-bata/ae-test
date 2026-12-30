@@ -293,6 +293,42 @@ describe("RouteGate quarantine", () => {
     expect(() => gate.admit(ROUTE_RUNNER_RECEIVER)).toThrow(/quarantined/);
   });
 
+  it("prefers the durable post-close closure verdict over the pre-close snapshot (#740)", () => {
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_RECEIVER, "qualified")));
+    const verdict = {
+      transportKind: "in-ae-receiver",
+      instance: "receiver-1",
+      quarantine: null,
+      requalified: null,
+    } as const;
+    // Only "clean" is zero — the false-zero was reading
+    // `quarantine() === null` while a job was still in flight.
+    expect(
+      gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+        ...verdict,
+        closure: "clean",
+      }),
+    ).toBe("zero");
+    for (const closure of ["in-flight", "quarantined", "unresolved", "unreadable"]) {
+      expect(
+        gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+          ...verdict,
+          closure,
+        }),
+      ).toBe("unknown");
+    }
+    // Durable evidence outranks even a proven pre-close requalification:
+    // a job the ledger still cannot resolve stays unknown.
+    expect(
+      gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, {
+        ...verdict,
+        quarantine: { id: "job-1", reason: "in-flight job unrecovered" },
+        requalified: true,
+        closure: "unresolved",
+      }),
+    ).toBe("unknown");
+  });
+
   it("reconcile requires closure evidence and records what it was conditioned on", () => {
     const gate = new RouteGate(record(route(ROUTE_RUNNER_FAKE_HOST, "qualified")));
     gate.recordClosure(ROUTE_RUNNER_FAKE_HOST, "present");
@@ -428,5 +464,87 @@ describe("run() admission", () => {
     expect(second.results[0]?.failure?.name).toBe("RouteAdmissionError");
     expect(second.results[0]?.failure?.admission?.reason).toContain("quarantined");
     gate.reconcile("operator verified no leftover AE process and port");
+  });
+});
+
+describe("the in-AE receiver route's attached ownership (issue #207)", () => {
+  /**
+   * The receiver transport never owns a process: it binds to a running AE
+   * through a per-session channel, so "attached" is its designed ownership
+   * kind — the owned-only rule that protects launch routes must not refuse
+   * it. "unknown" ownership still refuses on every route.
+   */
+  class ReceiverKindTransport implements HostTransport {
+    readonly kind = "in-ae-receiver";
+    readonly #inner = new FakeAfterEffectsTransport();
+    ownershipKind: "attached" | "unknown" = "attached";
+
+    available() {
+      return this.#inner.available();
+    }
+    launch() {
+      return this.#inner.launch();
+    }
+    invoke(...args: Parameters<FakeAfterEffectsTransport["invoke"]>) {
+      return this.#inner.invoke(...args);
+    }
+    ownership() {
+      return { kind: this.ownershipKind, evidence: "test receiver instance" };
+    }
+    hostState() {
+      return this.#inner.hostState();
+    }
+    hostPid() {
+      return this.#inner.hostPid();
+    }
+    ownedProcess() {
+      return this.#inner.ownedProcess();
+    }
+    attestation() {
+      return this.#inner.attestation();
+    }
+    close() {
+      return this.#inner.close();
+    }
+    // The receiver probes fixture.teardown() reads for its closure verdict.
+    quarantine() {
+      return null;
+    }
+    boundInstance() {
+      return "receiver-test-instance";
+    }
+    requalify() {
+      return Promise.resolve(true);
+    }
+    closureVerdict() {
+      return { kind: "clean" };
+    }
+  }
+
+  function receiverOptions(
+    file: string,
+    transport: ReceiverKindTransport,
+  ): RunOptions {
+    return options(file, {
+      transport,
+      routeGate: new RouteGate(record(route(ROUTE_RUNNER_RECEIVER, "qualified"))),
+    });
+  }
+
+  it("admits an attached session and runs the spec", async () => {
+    const spec = writeSpec("receiver-attached.spec.ts", PASSING_SPEC);
+    const summary = await run(receiverOptions(spec, new ReceiverKindTransport()));
+    expect(summary.results[0]?.status).toBe("passed");
+    expect(summary.results[0]?.cleanup?.status).toBe("ok");
+  });
+
+  it("still refuses unknown ownership on the receiver route", async () => {
+    const spec = writeSpec("receiver-unknown.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.ownershipKind = "unknown";
+    const summary = await run(receiverOptions(spec, transport));
+    expect(summary.results[0]?.status).toBe("failed");
+    expect(summary.results[0]?.failure?.name).toBe("HostNotOwnedError");
+    expect(summary.results[0]?.failure?.ownership?.kind).toBe("unknown");
   });
 });

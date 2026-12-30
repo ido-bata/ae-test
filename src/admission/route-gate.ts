@@ -39,12 +39,19 @@ export type RouteResidual = "zero" | "present" | "unknown" | "not-applicable";
  * - `quarantine`: the transport's own unrecovered-job record, or `null`.
  * - `requalified`: the result of the bounded `requalify()` attempt made
  *   during teardown; `null` when no quarantine existed to resolve.
+ * - `closure`: the transport's durable closure verdict read AFTER close
+ *   (`transport.closureVerdict()`, ae-a8n #740). `"clean"` is the only
+ *   zero; `"in-flight"`, `"quarantined"` and `"unresolved"` are all
+ *   "unknown" — an in-flight job is exactly the false-zero this field
+ *   exists to kill. Absent on ae-a8n builds that predate the API, in
+ *   which case the legacy `quarantine`-only reading applies.
  */
 export type ReceiverClosureVerdict = {
   readonly transportKind: string;
   readonly instance: string | null;
   readonly quarantine: { readonly id: string; readonly reason: string } | null;
   readonly requalified: boolean | null;
+  readonly closure?: string;
 };
 
 /**
@@ -164,6 +171,13 @@ export class RouteGate {
     }
     if (verdict.transportKind !== RECEIVER_TRANSPORT_KIND || verdict.instance === null) {
       return "unknown";
+    }
+    // Durable post-close evidence (ae-a8n #740) outranks the pre-close
+    // quarantine snapshot: `quarantine() === null` alone proved nothing
+    // about a job still in flight inside AE — the false-zero this
+    // verdict exists to kill.
+    if (verdict.closure !== undefined) {
+      return verdict.closure === "clean" ? "zero" : "unknown";
     }
     if (verdict.quarantine === null) {
       return "zero";

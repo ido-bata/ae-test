@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
-import { AfterEffects, type HostTransport } from "@ido-bata/ae-a8n";
+import { AfterEffects, type HostTransport, type LaunchOptions } from "@ido-bata/ae-a8n";
 
 import {
   RECEIVER_TRANSPORT_KIND,
@@ -139,6 +139,14 @@ export type FixtureOptions = {
    */
   readonly hostEnv?: Readonly<Record<string, string>>;
   /**
+   * Session authorization grant forwarded to `AfterEffects.launch`
+   * unchanged. Matters on attached routes (the in-AE receiver): an owned
+   * session needs no grant, while operating an attached target's
+   * privileged classes — extension methods, hostEnv, menu commands —
+   * requires the caller's recorded consent (ae-a8n #145).
+   */
+  readonly authorization?: LaunchOptions["authorization"];
+  /**
    * Debug-route gate shared by the whole run. Defaults to a per-fixture gate
    * over the shipped `.config/debug-routes.json`; the runner passes one gate so a
    * residual closure quarantines every later session in the run.
@@ -257,7 +265,10 @@ export class TestFixture {
    *
    * Refuses to run against an After Effects this run did not start: a test
    * opens projects and edits them, and an already-running AE may be someone's
-   * working session. The session is ended without touching that AE.
+   * working session. The session is ended without touching that AE. The one
+   * exception is the in-AE receiver route, whose designed ownership kind is
+   * "attached" — it binds to a running AE through a per-session channel and
+   * never owns or quits the process (issue #207).
    */
   async session(): Promise<AfterEffects> {
     if (this.#session === undefined) {
@@ -321,6 +332,9 @@ export class TestFixture {
           ...(this.#options.hostEnv === undefined
             ? {}
             : { hostEnv: this.#options.hostEnv }),
+          ...(this.#options.authorization === undefined
+            ? {}
+            : { authorization: this.#options.authorization }),
           ...(this.#options.timeoutMs === undefined
             ? {}
             : { timeoutMs: this.#options.timeoutMs }),
@@ -336,7 +350,14 @@ export class TestFixture {
         throw error;
       }
       const ownership = session.ownership();
-      if (ownership.kind !== "owned") {
+      // The in-AE receiver route never owns a process: "attached" is its
+      // designed ownership kind (the route record declares it), and
+      // teardown proves closure through the transport verdict instead of
+      // `quit`. "unknown" still refuses — unproven ownership is never
+      // admitted on any route (issue #207).
+      const receiverAttached =
+        this.#routeId === ROUTE_RUNNER_RECEIVER && ownership.kind === "attached";
+      if (ownership.kind !== "owned" && !receiverAttached) {
         // close() only quits a host the session owns, so on "unknown" the AE
         // may still be running afterwards — capture what it reported so the
         // refusal can say whether a leftover is likely.
@@ -472,7 +493,15 @@ export class TestFixture {
       // `quit: true` is the session's own report. Only the gate knows
       // whether this route owns an OS process whose closure still needs
       // independent verification — see RouteGate.closureResidual.
-      residual = this.#routeGate.closureResidual(this.#routeId, result.quit, recovery);
+      // The receiver verdict gains the transport's durable post-close
+      // closure read (ae-a8n #740): an in-flight or unresolved job is
+      // "unknown", never the false-zero `quarantine() === null` gave.
+      const closure = this.#receiverClosureKind();
+      const verdict =
+        recovery === undefined
+          ? undefined
+          : { ...recovery, ...(closure === undefined ? {} : { closure }) };
+      residual = this.#routeGate.closureResidual(this.#routeId, result.quit, verdict);
       // The receiver route attaches to a host it does not own, so
       // `quit: false` is the expected report there — the verdict, not
       // the quit flag, decides closure (issue #207).
@@ -563,6 +592,33 @@ export class TestFixture {
       };
     } catch {
       return undefined;
+    }
+  }
+
+  /**
+   * The transport's durable post-close closure verdict (ae-a8n #740),
+   * read after `session.close()` so it reflects the ledger, not the
+   * pre-close snapshot. `undefined` only when the transport predates
+   * the API — the gate then falls back to the legacy quarantine read.
+   * A present-but-unreadable verdict reports `"unreadable"`, which the
+   * gate treats as "unknown" rather than silently falling back.
+   */
+  #receiverClosureKind(): string | undefined {
+    const transport = this.#options.transport;
+    if (transport === undefined || transport.kind !== RECEIVER_TRANSPORT_KIND) {
+      return undefined;
+    }
+    const probe = transport as unknown as {
+      closureVerdict?: () => { readonly kind?: unknown };
+    };
+    if (typeof probe.closureVerdict !== "function") {
+      return undefined;
+    }
+    try {
+      const verdict = probe.closureVerdict();
+      return typeof verdict?.kind === "string" ? verdict.kind : "unreadable";
+    } catch {
+      return "unreadable";
     }
   }
 

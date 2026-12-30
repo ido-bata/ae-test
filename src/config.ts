@@ -15,6 +15,8 @@
 import { existsSync, globSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
+import type { LaunchOptions } from "@ido-bata/ae-a8n";
+
 export const CONFIG_FILE_NAME = "ae-test.config.json";
 
 /**
@@ -62,6 +64,13 @@ export type AeTestConfig = {
   readonly hostScript?: string;
   readonly installDir?: string;
   readonly hostEnv?: Readonly<Record<string, string>>;
+  /**
+   * Session authorization grant forwarded to `AfterEffects.launch`
+   * unchanged — the caller's recorded consent for privileged operations on
+   * attached routes (ae-a8n #145). Shape is validated here; scope semantics
+   * are ae-a8n's.
+   */
+  readonly authorization?: LaunchOptions["authorization"];
   readonly circuitBreaker?: AeTestCircuitBreakerConfig;
 };
 
@@ -123,6 +132,7 @@ const KNOWN_KEYS = new Set([
   "hostScript",
   "installDir",
   "hostEnv",
+  "authorization",
   "circuitBreaker",
 ]);
 
@@ -204,6 +214,10 @@ function validateConfig(raw: unknown, path: string): AeTestConfig {
     config.hostEnv = out;
   }
 
+  if (record.authorization !== undefined) {
+    config.authorization = validateAuthorization(record.authorization, path);
+  }
+
   if (record.circuitBreaker !== undefined) {
     config.circuitBreaker = validateCircuitBreaker(record.circuitBreaker, path);
   }
@@ -211,6 +225,42 @@ function validateConfig(raw: unknown, path: string): AeTestConfig {
   // `set` only assigns defined values, so the result satisfies AeTestConfig;
   // the wider property types above are what let the assignments typecheck.
   return config as AeTestConfig;
+}
+
+const AUTHORIZATION_SCOPES = ["extensionMethods", "hostEnv", "menuCommands"] as const;
+
+function validateAuthorization(
+  raw: unknown,
+  path: string,
+): NonNullable<LaunchOptions["authorization"]> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ConfigError(`config ${path}: "authorization" must be an object`);
+  }
+  const record = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (!(AUTHORIZATION_SCOPES as readonly string[]).includes(key)) {
+      throw new ConfigError(
+        `config ${path}: "authorization.${key}" is not a grant scope; ` +
+          `known scopes: ${AUTHORIZATION_SCOPES.join(", ")}`,
+      );
+    }
+    if (key === "extensionMethods") {
+      const valid =
+        typeof value === "boolean" ||
+        (Array.isArray(value) &&
+          value.every((name) => typeof name === "string" && name.length > 0));
+      if (!valid) {
+        throw new ConfigError(
+          `config ${path}: "authorization.extensionMethods" must be true, false, or a list of method names`,
+        );
+      }
+    } else if (typeof value !== "boolean") {
+      throw new ConfigError(`config ${path}: "authorization.${key}" must be a boolean`);
+    }
+    out[key] = value;
+  }
+  return out;
 }
 
 const CIRCUIT_BREAKER_KEYS = new Set([
