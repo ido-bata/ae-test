@@ -131,9 +131,10 @@ describe("parseRouteRecord", () => {
 describe("the shipped route record", () => {
   const gate = RouteGate.bundled();
 
-  it("qualifies only the in-process fake host", () => {
+  it("qualifies only the in-process fake host and the in-AE receiver", () => {
     // Admitting is exercised through run(); a qualified route does not throw.
     expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).not.toThrow();
+    expect(() => gate.admit(ROUTE_RUNNER_RECEIVER)).not.toThrow();
   });
 
   it("denies the real-host route (NOT_RUN) and every GUI/input route", () => {
@@ -142,7 +143,6 @@ describe("the shipped route record", () => {
       "example-real-host-consumer",
       "gui-backend",
       "foreground-input",
-      ROUTE_RUNNER_RECEIVER,
       "transport:never-seen",
     ]) {
       expect(() => gate.admit(id)).toThrow(RouteAdmissionError);
