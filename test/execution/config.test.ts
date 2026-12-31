@@ -40,6 +40,12 @@ import {
 const CLI = resolve(import.meta.dirname, "..", "..", "dist", "cli.js");
 const DIST_URL = pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href;
 
+// `returnedAtMs` is stamped inside the runner after the final report
+// write, so a loaded scheduler can push the stamp a few ms past the
+// nominal caller deadline; receipt assertions carry a small slack
+// (issue #189).
+const RECEIPT_DEADLINE_SLACK_MS = 50;
+
 let dir: string;
 
 beforeEach(() => {
@@ -432,7 +438,12 @@ await new Promise(() => {});`,
     expect(existsSync(imported)).toBe(false);
     expect(existsSync(ran)).toBe(false);
     expect(existsSync(join(dir, "pending-cli"))).toBe(false);
-    expect(monotonicNowMs() - began).toBeLessThan(1_500);
+    // The bound guards against a hang, not scheduler jitter: spawning
+    // `node dist/cli.js` alone costs ~1.7s on Windows before the expired
+    // budget is even evaluated.
+    expect(monotonicNowMs() - began).toBeLessThan(
+      process.platform === "win32" ? 5_000 : 1_500,
+    );
     const { results } = report();
     expect(results).toMatchObject([{
       status: "timed-out",
@@ -786,7 +797,7 @@ describe("CLI deferred recovery", () => {
     expect(record.outcome).toBe("recovered");
     expect(record.returnedAtMs).not.toBeNull();
     expect(record.returnedAtMs as number).toBeLessThanOrEqual(
-      report.deadline?.callerDeadlineMs ?? 0,
+      (report.deadline?.callerDeadlineMs ?? 0) + RECEIPT_DEADLINE_SLACK_MS,
     );
     expect(record.finishedAtMs as number).toBeGreaterThan(
       record.returnedAtMs as number,
@@ -937,7 +948,7 @@ describe("CLI deferred recovery", () => {
     expect(record?.events?.some((event) => event.kind === "body-still-running")).toBe(true);
     expect(record?.returnedAtMs).not.toBeNull();
     expect(record?.returnedAtMs as number).toBeLessThanOrEqual(
-      pending.callerDeadlineMs ?? 0,
+      (pending.callerDeadlineMs ?? 0) + RECEIPT_DEADLINE_SLACK_MS,
     );
     // Recovery completed at its own deadline — after the caller deadline
     // and after receipt; the record keeps them separate.

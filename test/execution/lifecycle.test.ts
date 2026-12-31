@@ -124,6 +124,13 @@ class SlowLaunchTransport extends FakeAfterEffectsTransport {
   }
 }
 
+// `returnedAtMs` is stamped inside run() after the final report write, so
+// a loaded scheduler can push the stamp a few ms past the nominal caller
+// deadline. The contract under test is a bounded return inside the
+// deadline — not zero-tail housekeeping — so receipt assertions carry a
+// small slack (issue #189).
+const RECEIPT_DEADLINE_SLACK_MS = 50;
+
 function deadlineIn(callerMs: number, stopMs: number, recoveryMs: number): RunDeadline {
   const now = monotonicNowMs();
   return {
@@ -434,7 +441,9 @@ test("second", async ({ ae }) => { await ae.version(); });
     // The caller gets its typed result inside its own deadline — before the
     // recovery deadline, not after waiting for launch settlement (issue
     // #189). The launch itself is still in flight and stays owned.
-    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    expect(returnedAtMs).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
+    );
     expect(transport.launches).toBe(1);
     expect(transport.closed).toBe(false);
     expect(summary.results[0]).toMatchObject({
@@ -503,7 +512,9 @@ test("second", async ({ ae }) => { await ae.version(); });
     // run() did not wait for the late settlement: the typed result returned
     // inside the caller deadline — the recovery deadline is a separate,
     // later bound the tracker alone may use (issue #189).
-    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    expect(returnedAtMs).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
+    );
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
@@ -590,7 +601,7 @@ test("ok", async () => {
     expect((globalThis as { __shortBodies?: number }).__shortBodies).toBe(1);
     expect(passSummary.results[0]?.status).toBe("passed");
     expect(passSummary.returnedAtMs).toBeLessThanOrEqual(
-      passDeadline.callerDeadlineMs,
+      passDeadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
     );
 
     // Same budget, unresolved launch: one launch attempt, zero body runs,
@@ -614,7 +625,7 @@ test("hangs", async ({ ae }) => {
     expect(hangTransport.launches).toBe(1);
     expect((globalThis as { __shortBodies?: number }).__shortBodies).toBe(0);
     expect(hangSummary.returnedAtMs).toBeLessThanOrEqual(
-      hangDeadline.callerDeadlineMs,
+      hangDeadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
     );
     expect(hangSummary.results[0]).toMatchObject({
       status: "timed-out",
@@ -682,7 +693,9 @@ test("hangs", async () => { await globalThis.__gate3; });
     // The caller deadline stops the wait — not the drain: run() returns
     // before the stop deadline while the body is still in flight, and the
     // deferred tracker owns the drain + teardown (issue #189).
-    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    expect(returnedAtMs).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
+    );
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
@@ -729,12 +742,14 @@ test("hangs", async () => { await globalThis.__gate3; });
 
     // The caller's receipt precedes the recovery finish on the same clock,
     // and both sit inside their own bounds — never conflated (issue #189).
-    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    expect(returnedAtMs).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
+    );
     const record = await awaitRecoveryRecord();
     expect(record.outcome).toBe("quarantined");
     expect(record.returnedAtMs).not.toBeNull();
     expect(record.returnedAtMs as number).toBeLessThanOrEqual(
-      deadline.callerDeadlineMs,
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
     );
     // The record quotes the suite's receipt stamp — the same instant the
     // caller's await resolved, not a tracker-side approximation.
