@@ -23,6 +23,19 @@ export const ROUTE_EXAMPLE_REAL_HOST = "example-real-host-consumer";
 /** ae-a8n's in-AE receiver transport (`transport.kind === "in-ae-receiver"`). */
 export const RECEIVER_TRANSPORT_KIND = "in-ae-receiver";
 export const ROUTE_RUNNER_RECEIVER = `transport:${RECEIVER_TRANSPORT_KIND}`;
+/**
+ * The same transport configured `ownedInstance`: it spawns and owns a
+ * dedicated After Effects (Job Object on Windows, `open -n` on macOS), so
+ * its closure contract is qualified separately from the attached route —
+ * an owned B2 proof never qualifies the attached route and vice versa
+ * (ae-test #207).
+ */
+export const ROUTE_RUNNER_RECEIVER_OWNED = `${ROUTE_RUNNER_RECEIVER}-owned`;
+
+const RECEIVER_ROUTES: ReadonlySet<string> = new Set([
+  ROUTE_RUNNER_RECEIVER,
+  ROUTE_RUNNER_RECEIVER_OWNED,
+]);
 
 export type RouteResidual = "zero" | "present" | "unknown" | "not-applicable";
 
@@ -89,12 +102,18 @@ export class RouteAdmissionError extends Error {
 export class RouteGate {
   readonly #record: RouteRecord;
   readonly #platform: NodeJS.Platform;
+  readonly #arch: string;
   #quarantineReason: string | undefined;
   #reconcileEvidence: string | undefined;
 
-  constructor(record: RouteRecord, platform: NodeJS.Platform = process.platform) {
+  constructor(
+    record: RouteRecord,
+    platform: NodeJS.Platform = process.platform,
+    arch: string = process.arch,
+  ) {
     this.#record = record;
     this.#platform = platform;
+    this.#arch = arch;
   }
 
   /** The gate over the shipped `.config/debug-routes.json` record. */
@@ -123,7 +142,7 @@ export class RouteGate {
         `run is quarantined: ${this.#quarantineReason}; reconcile before re-admission`,
       );
     }
-    const admission = admitRoute(this.#record, this.#platform, routeId);
+    const admission = admitRoute(this.#record, this.#platform, routeId, this.#arch);
     if (!admission.admit) {
       throw new RouteAdmissionError(routeId, admission.reason);
     }
@@ -155,7 +174,14 @@ export class RouteGate {
     quit: boolean | undefined,
     recovery?: ReceiverClosureVerdict,
   ): RouteResidual {
-    if (routeId === ROUTE_RUNNER_RECEIVER) {
+    if (RECEIVER_ROUTES.has(routeId)) {
+      // The owned route DOES own a process: `quit: false` is the session
+      // reporting its owned host still runs — "present", not a verdict
+      // input. The attached route never quits a host it does not own, so
+      // `quit` carries no information there.
+      if (routeId === ROUTE_RUNNER_RECEIVER_OWNED && quit === false) {
+        return "present";
+      }
       return this.#receiverResidual(recovery);
     }
     if (quit === false) {

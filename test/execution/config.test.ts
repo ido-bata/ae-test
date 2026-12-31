@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -112,6 +112,32 @@ describe("config file", () => {
 
     writeJson(bad, { hostEnv: { A: 1 } });
     expect(() => loadConfigFile(bad)).toThrow(/hostEnv\.A/);
+
+    writeJson(bad, { receiver: { ownedInstance: "yes" } });
+    expect(() => loadConfigFile(bad)).toThrow(/receiver\.ownedInstance/);
+
+    writeJson(bad, { receiver: { nope: true } });
+    expect(() => loadConfigFile(bad)).toThrow(/receiver.*unknown key "nope"/);
+
+    writeJson(bad, { receiver: "owned" });
+    expect(() => loadConfigFile(bad)).toThrow(/receiver.*must be an object/);
+  });
+
+  it("loads a receiver section with the owned selection", () => {
+    const configPath = join(dir, "project", CONFIG_FILE_NAME);
+    writeJson(configPath, {
+      receiver: {
+        ownedInstance: true,
+        channelDir: "channels/owned",
+        pluginArtifact: "artifacts/A8NReceiver.artifact.json",
+      },
+    });
+    const loaded = loadConfigFile(configPath);
+    expect(loaded.config.receiver).toEqual({
+      ownedInstance: true,
+      channelDir: "channels/owned",
+      pluginArtifact: "artifacts/A8NReceiver.artifact.json",
+    });
   });
 });
 
@@ -126,7 +152,7 @@ describe("spec discovery", () => {
     writeFileSync(join(dir, "plain.ts"), "export {};\n", "utf-8");
 
     const found = discoverSpecs(DEFAULT_SPEC_PATTERNS, dir);
-    expect(found.map((path) => path.slice(dir.length + 1))).toEqual([
+    expect(found.map((path) => relative(dir, path).split(sep).join("/"))).toEqual([
       "a.spec.mjs",
       "b.spec.ts",
       "nested/c.spec.js",
@@ -245,6 +271,27 @@ describe("CLI with config and discovery", () => {
     // A path that merely starts with a dash inside a directory is fine.
     const result = cli(["--install-dir", "./-custom-install", "--fake-host"], project);
     expect(result.stderr).not.toContain("--install-dir needs a path value");
+  });
+
+  it("rejects receiver selections without --transport in-ae-receiver", () => {
+    const project = join(dir, "project");
+    mkdirSync(project, { recursive: true });
+    writeSpec(project, "one.spec.mjs");
+    // The owned flag alone is an incomplete selection: refused as a
+    // setup error before anything launches (ae-test #207).
+    const flag = cli(["--receiver-owned-instance"], project);
+    expect(flag.status).toBe(2);
+    expect(flag.stderr).toContain("--receiver-* options require --transport in-ae-receiver");
+    // A config "receiver" section without the transport flag refuses the
+    // same way — the selection is never silently ignored.
+    writeJson(join(project, CONFIG_FILE_NAME), {
+      specs: ["*.spec.mjs"],
+      host: "fake",
+      receiver: { ownedInstance: true },
+    });
+    const cfg = cli([], project);
+    expect(cfg.status).toBe(2);
+    expect(cfg.stderr).toContain('config "receiver" requires --transport in-ae-receiver');
   });
 
   it("exits 2 for a missing explicit --config", () => {

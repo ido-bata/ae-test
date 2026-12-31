@@ -66,17 +66,114 @@
     },
     {
       "id": "transport:in-ae-receiver",
-      "platform": "any",
-      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport (product-bundled AEGP receiver plug-in)",
+      "platform": "darwin",
+      "arch": "arm64",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport attached mode (product-bundled AEGP receiver plug-in)",
       "containment": "Attached route: no OS process is spawned or owned. The session binds to an already-running After Effects through a per-session channel directory; the plug-in claims jobs only while a live channel token exists, and in-flight jobs past their expiry quarantine the transport until proven recovery (ae-a8n #729/#730).",
       "deadline": "T = per-test timeoutMs plus the transport's heartbeat/expiry bounds; D = T + bounded teardown including one bounded requalify attempt. The receiver's own expiry and quarantine records are the deadline evidence; no OS-process deadline applies because none is owned.",
       "ownership": "attached — the transport owns no process; ownership evidence is the bound receiver instance plus channel id/token attestation (ae-a8n #729).",
-      "evidence": "ae-a8n fake-plug-in transport tests (test/receiver/*) plus verified-on-real-host acceptance on AE 26.5.3x9 (ae-a8n #675): install.sh-managed MediaCore deployment (hash-attested), one-shot launch/job/close reclaim, B1 response-loss exactly-once, B2 deadline quarantine auto-stop and next-job success, and ae-test real-CLI runs (extension round-trip, exception recovery, deadline return, next job).",
+      "evidence": "Measured scope only: macOS arm64, AE 26.5.3x9, ae-a8n 0.5.0-era receiver candidate — verified-on-real-host acceptance (ae-a8n #675): install.sh-managed MediaCore deployment (hash-attested), one-shot launch/job/close reclaim, B1 response-loss exactly-once, B2 deadline quarantine auto-stop and next-job success, and ae-test real-CLI runs (extension round-trip, exception recovery, deadline return, next job). Qualification is per distribution candidate; this entry does not cover the Windows-train candidate or other AE versions.",
       "qualification": "qualified",
       "hardTimeout": {
         "osProcess": false,
         "independentDeadline": false,
         "nonEscapeContainment": false
+      }
+    },
+    {
+      "id": "transport:in-ae-receiver",
+      "platform": "darwin",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport attached mode (product-bundled AEGP receiver plug-in)",
+      "containment": "Attached route: no OS process is spawned or owned. The session binds to an already-running After Effects through a per-session channel directory; the plug-in claims jobs only while a live channel token exists, and in-flight jobs past their expiry quarantine the transport until proven recovery (ae-a8n #729/#730).",
+      "deadline": "T = per-test timeoutMs plus the transport's heartbeat/expiry bounds; D = T + bounded teardown including one bounded requalify attempt. The receiver's own expiry and quarantine records are the deadline evidence; no OS-process deadline applies because none is owned.",
+      "ownership": "attached — the transport owns no process; ownership evidence is the bound receiver instance plus channel id/token attestation (ae-a8n #729).",
+      "evidence": "No real-host measurement on macOS x64; the only qualified scope is arm64 (sibling entry).",
+      "qualification": "unknown",
+      "blockedReason": "NOT_RUN on darwin/x64: qualification evidence exists only for arm64 (AE 26.5.3x9). Requalify after a measured run on this architecture.",
+      "hardTimeout": {
+        "osProcess": false,
+        "independentDeadline": false,
+        "nonEscapeContainment": false
+      }
+    },
+    {
+      "id": "transport:in-ae-receiver",
+      "platform": "win32",
+      "arch": "x64",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport attached mode (product-bundled AEGP receiver plug-in)",
+      "containment": "Attached route: no OS process is spawned or owned. The session binds to an already-running After Effects through a per-session channel directory; the plug-in claims jobs only while a live channel token exists, and in-flight jobs past their expiry quarantine the transport until proven recovery (ae-a8n #729/#730).",
+      "deadline": "T = per-test timeoutMs plus the transport's heartbeat/expiry bounds; D = T + bounded teardown including one bounded requalify attempt. The receiver's own expiry and quarantine records are the deadline evidence; no OS-process deadline applies because none is owned.",
+      "ownership": "attached — the transport owns no process; ownership evidence is the bound receiver instance plus install-pinned census attestation (ae-a8n #746/#211).",
+      "evidence": "Measured scope only: uuu-win, Windows x64, AE 2026 26.5.4x3, ae-a8n Windows-train candidate (760+761+729+730 stack, receiver artifact build de33395 sha256 1fc6b614…) — ae-test real-CLI runs on release/1.4.0 + file:-linked candidate: receiver.spec one-shot PASS (version() round-trip 95 ms) and verify.spec lifecycle PASS (extension round-trip, exception recovery, deadline UNKNOWN return, wedged-job next-job success, 9,979 ms). User AE 27.0 kernel identity unchanged; zero focus takeover. Qualification is per distribution candidate; this entry does not cover other AE versions, other Windows arches, or the owned route.",
+      "qualification": "qualified",
+      "hardTimeout": {
+        "osProcess": false,
+        "independentDeadline": false,
+        "nonEscapeContainment": false
+      }
+    },
+    {
+      "id": "transport:in-ae-receiver",
+      "platform": "win32",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport attached mode (product-bundled AEGP receiver plug-in)",
+      "containment": "Attached route: no OS process is spawned or owned. The session binds to an already-running After Effects through a per-session channel directory; the plug-in claims jobs only while a live channel token exists, and in-flight jobs past their expiry quarantine the transport until proven recovery (ae-a8n #729/#730).",
+      "deadline": "T = per-test timeoutMs plus the transport's heartbeat/expiry bounds; D = T + bounded teardown including one bounded requalify attempt. The receiver's own expiry and quarantine records are the deadline evidence; no OS-process deadline applies because none is owned.",
+      "ownership": "attached — the transport owns no process; ownership evidence is the bound receiver instance plus install-pinned census attestation (ae-a8n #746/#211).",
+      "evidence": "No real-host measurement on Windows ARM64; the only qualified scope is x64 (sibling entry).",
+      "qualification": "unknown",
+      "blockedReason": "NOT_RUN on win32/arm64 (also unqualified upstream: ae-a8n maps no receiver artifact for win32/arm64). Requalify only after upstream ships and measures an ARM64 candidate.",
+      "hardTimeout": {
+        "osProcess": false,
+        "independentDeadline": false,
+        "nonEscapeContainment": false
+      }
+    },
+    {
+      "id": "transport:in-ae-receiver-owned",
+      "platform": "win32",
+      "arch": "x64",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport ownedInstance (Job Object launch, ae-a8n #730)",
+      "containment": "Owned route: ae-a8n spawns a dedicated AfterFX.exe inside a Job Object with KILL_ON_JOB_CLOSE before its first instruction runs — job members' children join the job and breakaway is not permitted, so no descendant escapes the boundary; the holder's death closes the job and reaps the tree. A detached watchdog (deadline-bounded, identity-bound) reclaims the owned pid if the ae-test owner dies mid-launch or mid-session.",
+      "deadline": "T = per-test timeoutMs plus the transport's heartbeat/expiry bounds; the owned watchdog carries an independent backstop deadline (default 6 h) that survives runner death; D = T + bounded teardown including owned-process termination, watchdog observation, and one bounded requalify attempt.",
+      "ownership": "owned — the transport spawned the After Effects process itself (Job Object member, census-attributed pid + kernel creation-time identity) and terminates it on close; the user's own After Effects processes are never targeted.",
+      "evidence": "Measured on uuu-win through the packed distribution candidate (ae-a8n 0.8.0 tarball sha512-sKG+ZvnhTsXu6…0k0oMDPuwABUg== from the 760+761+729+730 stack at 8e7ac45, ae-test packed tarball, receiver artifact buildId 8e7ac45 executableSha256 7844b0df9dd3589c46ac38d31a2fa69028a4b2866023814f2f06a3c9488f25ac, AE 2026 26.5.4x3): normal CLI one-shot PASS (owned.spec, version() round-trip, 21.0 s wall), verify CLI PASS (extension round-trip, exception recovery, 800 ms deadline UNKNOWN return without resend, next-job success after the wedged job, 27.8 s wall). Closure proven by closureVerdict=clean plus ownedResidual=gone (owned AE pid and watchdog pid verified dead); the failed first verify attempt correctly quarantined the route and refused the next run until independent census+ledger reconciliation removed the claim — pending/unresolved residuals issue zero next jobs. Scope: win32/x64, AE 2026 26.5.4x3, this distribution candidate only; darwin and win32/arm64 owned entries stay unknown.",
+      "qualification": "qualified",
+      "hardTimeout": {
+        "osProcess": true,
+        "independentDeadline": true,
+        "nonEscapeContainment": true
+      }
+    },
+    {
+      "id": "transport:in-ae-receiver-owned",
+      "platform": "win32",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport ownedInstance (Job Object launch, ae-a8n #730)",
+      "containment": "Owned route: ae-a8n spawns a dedicated AfterFX.exe inside a Job Object with KILL_ON_JOB_CLOSE before its first instruction runs — job members' children join the job and breakaway is not permitted, so no descendant escapes the boundary; the holder's death closes the job and reaps the tree. A detached watchdog (deadline-bounded, identity-bound) reclaims the owned pid if the ae-test owner dies mid-launch or mid-session.",
+      "deadline": "T = per-test timeoutMs plus the transport's heartbeat/expiry bounds; the owned watchdog carries an independent backstop deadline (default 6 h) that survives runner death; D = T + bounded teardown including owned-process termination, watchdog observation, and one bounded requalify attempt.",
+      "ownership": "owned — the transport spawned the After Effects process itself (Job Object member, census-attributed pid + kernel creation-time identity) and terminates it on close; the user's own After Effects processes are never targeted.",
+      "evidence": "No real-host measurement on Windows ARM64; upstream maps no receiver artifact for win32/arm64 at all.",
+      "qualification": "unknown",
+      "blockedReason": "NOT_RUN and upstream-unsupported on win32/arm64. Requalify only after an ARM64 candidate exists and is measured through the public run/CLI.",
+      "hardTimeout": {
+        "osProcess": true,
+        "independentDeadline": true,
+        "nonEscapeContainment": true
+      }
+    },
+    {
+      "id": "transport:in-ae-receiver-owned",
+      "platform": "darwin",
+      "entrypoint": "src/fixture.ts#TestFixture.session with ae-a8n InAeReceiverTransport ownedInstance (`open -n` launch, ae-a8n #742/#744)",
+      "containment": "Owned route: ae-a8n spawns a dedicated After Effects via `open -n -g` with a private receiver channel; a detached identity-bound watchdog reclaims the owned pid if the owner dies. Upstream API-level proofs exist on macOS; the ae-test run/CLI contract is unproven.",
+      "deadline": "T = per-test timeoutMs plus the transport's heartbeat/expiry bounds; the owned watchdog carries an independent backstop deadline that survives runner death; D = T + bounded teardown including owned-process termination and one bounded requalify attempt.",
+      "ownership": "owned — the transport spawned the After Effects process itself and terminates it on close; the user's own After Effects processes are never targeted.",
+      "evidence": "No ae-test run/CLI measurement on any macOS arch. Upstream public-API owned proofs (ae-a8n #742/#744) do not qualify this route: the CLI selection, route record and closure verdict path are ae-test's own contract.",
+      "qualification": "unknown",
+      "blockedReason": "NOT_RUN through the public ae-test run/CLI on macOS. Requalify only after a measured run on the packed candidate records A normal / B deadline non-resend outer reclaim / C success plus independent owned-resource reclaim.",
+      "hardTimeout": {
+        "osProcess": true,
+        "independentDeadline": true,
+        "nonEscapeContainment": true
       }
     },
     {

@@ -86,6 +86,12 @@ Options:
   --receiver-ae-version <ver>    Pin the session to one AE version
   --receiver-plugin-artifact <file>  A8NReceiver.artifact.json manifest the
                           answering plug-in must attest to
+  --receiver-owned-instance  Run the owned route: ae-a8n spawns and owns a
+                          dedicated After Effects for the session (Job
+                          Object on Windows, a separate instance on macOS)
+                          instead of attaching to a running one. Requires
+                          an ae-a8n build new enough to declare
+                          ownershipMode(); there is no attached fallback
   --conformance           Write conformance.json evidence beside report.json
   --capability-catalog <path>  ae-devtools catalog.json to validate capability IDs
   --source-sha <sha>      Git SHA of the code under test for the evidence record
@@ -122,6 +128,7 @@ type CliOptions = {
   receiverInstance?: string;
   receiverAeVersion?: string;
   receiverPluginArtifact?: string;
+  receiverOwnedInstance?: boolean;
   conformance?: boolean;
   capabilityCatalog?: string;
   sourceSha?: string;
@@ -208,6 +215,9 @@ function parse(argv: readonly string[]): Parsed {
         options.receiverPluginArtifact = value;
         break;
       }
+      case "--receiver-owned-instance":
+        options.receiverOwnedInstance = true;
+        break;
       case "--update-snapshots":
         options.updateSnapshots = true;
         break;
@@ -383,7 +393,8 @@ async function main(): Promise<number> {
     options.receiverChannelDir !== undefined ||
     options.receiverInstance !== undefined ||
     options.receiverAeVersion !== undefined ||
-    options.receiverPluginArtifact !== undefined;
+    options.receiverPluginArtifact !== undefined ||
+    options.receiverOwnedInstance === true;
   if (receiverOnlyFlags && options.transport !== "in-ae-receiver") {
     process.stderr.write("--receiver-* options require --transport in-ae-receiver\n");
     return 2;
@@ -411,6 +422,14 @@ async function main(): Promise<number> {
       return 2;
     }
     throw error;
+  }
+
+  // A config "receiver" section selects receiver transport options; like
+  // the CLI flags it is meaningless — and therefore refused — without an
+  // explicit --transport in-ae-receiver (ae-test #207).
+  if (config.receiver !== undefined && options.transport !== "in-ae-receiver") {
+    process.stderr.write('config "receiver" requires --transport in-ae-receiver\n');
+    return 2;
   }
 
   // Spec selection, most explicit first: positional files, then --spec
@@ -550,7 +569,7 @@ async function main(): Promise<number> {
   let transport: HostTransport | undefined;
   let fakeTransport: FakeAfterEffectsTransport | undefined;
   if (options.transport === "in-ae-receiver") {
-    transport = await createReceiverTransport(options, installDir);
+    transport = await createReceiverTransport(options, installDir, config, configDir);
   } else if (useFake) {
     fakeTransport = await createFakeTransport();
     transport = fakeTransport;
@@ -844,6 +863,7 @@ type ReceiverTransportConstructor = new (options?: {
   expectedAeVersion?: string;
   pluginArtifact?: string;
   aeInstallDir?: string;
+  ownedInstance?: boolean;
 }) => HostTransport;
 
 /**
@@ -851,10 +871,18 @@ type ReceiverTransportConstructor = new (options?: {
  * installed (issue #207). The pinned dependency may predate the receiver;
  * capability is detected on the module's own export so an older ae-a8n
  * fails with a typed setup error instead of a deep import failure.
+ *
+ * Selection precedence is CLI flag > config "receiver" > transport
+ * default, per option — the same contract as every other CLI option.
+ * `ownedInstance` is never implied: only an explicit flag or config
+ * value selects the owned route, and an ae-a8n too old to declare
+ * `ownershipMode()` is refused by the fixture before launch.
  */
 async function createReceiverTransport(
   options: CliOptions,
   installDir: string | undefined,
+  config: AeTestConfig,
+  configDir: string,
 ): Promise<HostTransport> {
   const mod = (await import("@ido-bata/ae-a8n")) as {
     InAeReceiverTransport?: ReceiverTransportConstructor;
@@ -865,19 +893,28 @@ async function createReceiverTransport(
         "InAeReceiverTransport (ae-a8n #728 and later); the installed version does not",
     );
   }
+  const receiver = config.receiver;
+  const cfgPath = (value: string | undefined): string | undefined =>
+    value === undefined ? undefined : resolve(configDir, value);
+  const pick = <T>(cli: T | undefined, cfg: T | undefined): T | undefined =>
+    cli ?? cfg;
+  const channelDir = pick(options.receiverChannelDir, cfgPath(receiver?.channelDir));
+  const expectedInstance = pick(options.receiverInstance, receiver?.instance);
+  const expectedAeVersion = pick(options.receiverAeVersion, receiver?.aeVersion);
+  const pluginArtifact = pick(
+    options.receiverPluginArtifact,
+    cfgPath(receiver?.pluginArtifact),
+  );
+  const ownedInstance = pick(
+    options.receiverOwnedInstance === true ? true : undefined,
+    receiver?.ownedInstance,
+  );
   return new mod.InAeReceiverTransport({
-    ...(options.receiverChannelDir === undefined
-      ? {}
-      : { channelDir: resolve(options.receiverChannelDir) }),
-    ...(options.receiverInstance === undefined
-      ? {}
-      : { expectedInstance: options.receiverInstance }),
-    ...(options.receiverAeVersion === undefined
-      ? {}
-      : { expectedAeVersion: options.receiverAeVersion }),
-    ...(options.receiverPluginArtifact === undefined
-      ? {}
-      : { pluginArtifact: resolve(options.receiverPluginArtifact) }),
+    ...(channelDir === undefined ? {} : { channelDir: resolve(channelDir) }),
+    ...(expectedInstance === undefined ? {} : { expectedInstance }),
+    ...(expectedAeVersion === undefined ? {} : { expectedAeVersion }),
+    ...(pluginArtifact === undefined ? {} : { pluginArtifact: resolve(pluginArtifact) }),
+    ...(ownedInstance === true ? { ownedInstance: true } : {}),
     // The attached route binds channel.json's target to the ONE After
     // Effects process the install census proves is running (#746). Without
     // the pin, resolveInstall picks the newest install on the machine —
