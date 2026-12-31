@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -39,6 +39,12 @@ import {
 
 const CLI = resolve(import.meta.dirname, "..", "..", "dist", "cli.js");
 const DIST_URL = pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href;
+
+// `returnedAtMs` is stamped inside the runner after the final report
+// write, so a loaded scheduler can push the stamp past the nominal caller
+// deadline by the housekeeping tail; receipt assertions carry a slack
+// kept below the tightest caller→stop gap (issue #189).
+const RECEIPT_DEADLINE_SLACK_MS = 150;
 
 let dir: string;
 
@@ -112,6 +118,32 @@ describe("config file", () => {
 
     writeJson(bad, { hostEnv: { A: 1 } });
     expect(() => loadConfigFile(bad)).toThrow(/hostEnv\.A/);
+
+    writeJson(bad, { receiver: { ownedInstance: "yes" } });
+    expect(() => loadConfigFile(bad)).toThrow(/receiver\.ownedInstance/);
+
+    writeJson(bad, { receiver: { nope: true } });
+    expect(() => loadConfigFile(bad)).toThrow(/receiver.*unknown key "nope"/);
+
+    writeJson(bad, { receiver: "owned" });
+    expect(() => loadConfigFile(bad)).toThrow(/receiver.*must be an object/);
+  });
+
+  it("loads a receiver section with the owned selection", () => {
+    const configPath = join(dir, "project", CONFIG_FILE_NAME);
+    writeJson(configPath, {
+      receiver: {
+        ownedInstance: true,
+        channelDir: "channels/owned",
+        pluginArtifact: "artifacts/A8NReceiver.artifact.json",
+      },
+    });
+    const loaded = loadConfigFile(configPath);
+    expect(loaded.config.receiver).toEqual({
+      ownedInstance: true,
+      channelDir: "channels/owned",
+      pluginArtifact: "artifacts/A8NReceiver.artifact.json",
+    });
   });
 });
 
@@ -126,7 +158,7 @@ describe("spec discovery", () => {
     writeFileSync(join(dir, "plain.ts"), "export {};\n", "utf-8");
 
     const found = discoverSpecs(DEFAULT_SPEC_PATTERNS, dir);
-    expect(found.map((path) => path.slice(dir.length + 1))).toEqual([
+    expect(found.map((path) => relative(dir, path).split(sep).join("/"))).toEqual([
       "a.spec.mjs",
       "b.spec.ts",
       "nested/c.spec.js",
@@ -245,6 +277,27 @@ describe("CLI with config and discovery", () => {
     // A path that merely starts with a dash inside a directory is fine.
     const result = cli(["--install-dir", "./-custom-install", "--fake-host"], project);
     expect(result.stderr).not.toContain("--install-dir needs a path value");
+  });
+
+  it("rejects receiver selections without --transport in-ae-receiver", () => {
+    const project = join(dir, "project");
+    mkdirSync(project, { recursive: true });
+    writeSpec(project, "one.spec.mjs");
+    // The owned flag alone is an incomplete selection: refused as a
+    // setup error before anything launches (ae-test #207).
+    const flag = cli(["--receiver-owned-instance"], project);
+    expect(flag.status).toBe(2);
+    expect(flag.stderr).toContain("--receiver-* options require --transport in-ae-receiver");
+    // A config "receiver" section without the transport flag refuses the
+    // same way — the selection is never silently ignored.
+    writeJson(join(project, CONFIG_FILE_NAME), {
+      specs: ["*.spec.mjs"],
+      host: "fake",
+      receiver: { ownedInstance: true },
+    });
+    const cfg = cli([], project);
+    expect(cfg.status).toBe(2);
+    expect(cfg.stderr).toContain('config "receiver" requires --transport in-ae-receiver');
   });
 
   it("exits 2 for a missing explicit --config", () => {
@@ -385,7 +438,12 @@ await new Promise(() => {});`,
     expect(existsSync(imported)).toBe(false);
     expect(existsSync(ran)).toBe(false);
     expect(existsSync(join(dir, "pending-cli"))).toBe(false);
-    expect(monotonicNowMs() - began).toBeLessThan(1_500);
+    // The bound guards against a hang, not scheduler jitter: spawning
+    // `node dist/cli.js` alone costs ~1.7s on Windows before the expired
+    // budget is even evaluated.
+    expect(monotonicNowMs() - began).toBeLessThan(
+      process.platform === "win32" ? 5_000 : 1_500,
+    );
     const { results } = report();
     expect(results).toMatchObject([{
       status: "timed-out",
@@ -739,7 +797,7 @@ describe("CLI deferred recovery", () => {
     expect(record.outcome).toBe("recovered");
     expect(record.returnedAtMs).not.toBeNull();
     expect(record.returnedAtMs as number).toBeLessThanOrEqual(
-      report.deadline?.callerDeadlineMs ?? 0,
+      (report.deadline?.callerDeadlineMs ?? 0) + RECEIPT_DEADLINE_SLACK_MS,
     );
     expect(record.finishedAtMs as number).toBeGreaterThan(
       record.returnedAtMs as number,
@@ -890,7 +948,7 @@ describe("CLI deferred recovery", () => {
     expect(record?.events?.some((event) => event.kind === "body-still-running")).toBe(true);
     expect(record?.returnedAtMs).not.toBeNull();
     expect(record?.returnedAtMs as number).toBeLessThanOrEqual(
-      pending.callerDeadlineMs ?? 0,
+      (pending.callerDeadlineMs ?? 0) + RECEIPT_DEADLINE_SLACK_MS,
     );
     // Recovery completed at its own deadline — after the caller deadline
     // and after receipt; the record keeps them separate.

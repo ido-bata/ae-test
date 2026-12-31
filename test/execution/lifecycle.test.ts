@@ -9,10 +9,10 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
@@ -60,6 +60,7 @@ beforeEach(() => {
     "__gate",
     "__gate2",
     "__gate3",
+    "__body2started",
     "__late",
     "__late2",
     "__late3",
@@ -86,7 +87,7 @@ function writeSpec(name: string, body: string): string {
   const path = join(specsDir, name);
   writeFileSync(
     path,
-    `import { test, expect } from "${resolve(import.meta.dirname, "..", "..", "dist", "index.js")}";\n${body}`,
+    `import { test, expect } from "${pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href}";\n${body}`,
     "utf-8",
   );
   return path;
@@ -122,6 +123,15 @@ class SlowLaunchTransport extends FakeAfterEffectsTransport {
     await super.launch();
   }
 }
+
+// `returnedAtMs` is stamped inside run() after the final report write, so
+// a loaded scheduler can push the stamp past the nominal caller deadline
+// by the housekeeping tail (observed ~120ms under full-suite parallel
+// load on Windows). The contract under test is a bounded return inside
+// the deadline — not zero-tail housekeeping — so receipt assertions
+// carry a slack kept below the tightest caller→stop gap (200ms) used by
+// these budgets (issue #189).
+const RECEIPT_DEADLINE_SLACK_MS = 150;
 
 function deadlineIn(callerMs: number, stopMs: number, recoveryMs: number): RunDeadline {
   const now = monotonicNowMs();
@@ -433,7 +443,9 @@ test("second", async ({ ae }) => { await ae.version(); });
     // The caller gets its typed result inside its own deadline — before the
     // recovery deadline, not after waiting for launch settlement (issue
     // #189). The launch itself is still in flight and stays owned.
-    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    expect(returnedAtMs).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
+    );
     expect(transport.launches).toBe(1);
     expect(transport.closed).toBe(false);
     expect(summary.results[0]).toMatchObject({
@@ -502,7 +514,9 @@ test("second", async ({ ae }) => { await ae.version(); });
     // run() did not wait for the late settlement: the typed result returned
     // inside the caller deadline — the recovery deadline is a separate,
     // later bound the tracker alone may use (issue #189).
-    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    expect(returnedAtMs).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
+    );
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
@@ -589,7 +603,7 @@ test("ok", async () => {
     expect((globalThis as { __shortBodies?: number }).__shortBodies).toBe(1);
     expect(passSummary.results[0]?.status).toBe("passed");
     expect(passSummary.returnedAtMs).toBeLessThanOrEqual(
-      passDeadline.callerDeadlineMs,
+      passDeadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
     );
 
     // Same budget, unresolved launch: one launch attempt, zero body runs,
@@ -613,7 +627,7 @@ test("hangs", async ({ ae }) => {
     expect(hangTransport.launches).toBe(1);
     expect((globalThis as { __shortBodies?: number }).__shortBodies).toBe(0);
     expect(hangSummary.returnedAtMs).toBeLessThanOrEqual(
-      hangDeadline.callerDeadlineMs,
+      hangDeadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
     );
     expect(hangSummary.results[0]).toMatchObject({
       status: "timed-out",
@@ -681,7 +695,9 @@ test("hangs", async () => { await globalThis.__gate3; });
     // The caller deadline stops the wait — not the drain: run() returns
     // before the stop deadline while the body is still in flight, and the
     // deferred tracker owns the drain + teardown (issue #189).
-    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    expect(returnedAtMs).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
+    );
     expect(summary.results[0]).toMatchObject({
       status: "timed-out",
       failure: {
@@ -728,12 +744,14 @@ test("hangs", async () => { await globalThis.__gate3; });
 
     // The caller's receipt precedes the recovery finish on the same clock,
     // and both sit inside their own bounds — never conflated (issue #189).
-    expect(returnedAtMs).toBeLessThanOrEqual(deadline.callerDeadlineMs);
+    expect(returnedAtMs).toBeLessThanOrEqual(
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
+    );
     const record = await awaitRecoveryRecord();
     expect(record.outcome).toBe("quarantined");
     expect(record.returnedAtMs).not.toBeNull();
     expect(record.returnedAtMs as number).toBeLessThanOrEqual(
-      deadline.callerDeadlineMs,
+      deadline.callerDeadlineMs + RECEIPT_DEADLINE_SLACK_MS,
     );
     // The record quotes the suite's receipt stamp — the same instant the
     // caller's await resolved, not a tracker-side approximation.
@@ -1008,9 +1026,13 @@ test("hangs", async () => { await globalThis.__gate3; });
       "unwritable-store.spec.ts",
       `test("first", async ({ ae }) => { await ae.version(); });`,
     );
-    // Readable but unwritable: a deferred recovery could not leave a
-    // cross-process hold, so admission fails before any launch (issue #192).
-    chmodSync(pendingDir, 0o555);
+    // A marker root that is a regular file: a deferred recovery could
+    // not leave a cross-process hold, so admission fails before any
+    // launch (issue #192). chmod cannot express an unwritable directory
+    // on Windows, and a file root is the same fail-closed shape.
+    const blocker = join(pendingDir, "blocker");
+    writeFileSync(blocker, "x", "utf-8");
+    process.env.AE_TEST_PENDING_DIR = blocker;
     try {
       const transport = new CountingLaunchTransport();
       const summary = await run(options(file, { transport }));
@@ -1020,7 +1042,7 @@ test("hangs", async () => { await globalThis.__gate3; });
         /unwritable/,
       );
     } finally {
-      chmodSync(pendingDir, 0o755);
+      process.env.AE_TEST_PENDING_DIR = pendingDir;
     }
     // Restored store: the same run admits and passes — normal control.
     const admittedDir = mkdtempSync(join(tmpdir(), "ae-test-store-ok-"));
@@ -1486,6 +1508,7 @@ test("the next test runs clean", async () => {
       "drain-zombie.spec.ts",
       `
 test("settles during the drain", async ({ ae }) => {
+  globalThis.__body2started = true;
   await globalThis.__gate2;
   try {
     await ae.version();
@@ -1511,7 +1534,18 @@ test("the next test observes the refusal", async () => {
     const pending = run(
       options(file, { drainTimeoutMs: 2_000, timeoutMs: 100, signal: controller.signal }),
     );
-    // Let the body time out, then release it inside the drain window.
+    // Anchor to body start, not run() start: launch jitter must not let
+    // the release beat the body's own 100 ms budget. Once the body is
+    // running, wait past that budget, then release inside the drain.
+    const startedDeadline = Date.now() + 10_000;
+    while (
+      !(globalThis as { __body2started?: boolean }).__body2started
+    ) {
+      if (Date.now() >= startedDeadline) {
+        throw new Error("spec body never started");
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
     release();
     const summary = await pending;

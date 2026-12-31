@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
@@ -46,7 +47,7 @@ function writeSpec(name: string, body: string): string {
   const path = join(specsDir, name);
   writeFileSync(
     path,
-    `import { test, expect } from "${resolve(import.meta.dirname, "..", "..", "dist", "index.js")}";\n${body}`,
+    `import { test, expect } from "${pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href}";\n${body}`,
     "utf-8",
   );
   return path;
@@ -185,7 +186,7 @@ test("wants a fixture that is not there", async ({ ae, fixture }) => {
     const file = writeSpec(
       "skip.spec.ts",
       `
-import { skip } from "${resolve(import.meta.dirname, "..", "..", "dist", "index.js")}";
+import { skip } from "${pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href}";
 skip("not yet", async () => { throw new Error("should not run"); });
 `,
     );
@@ -528,7 +529,7 @@ describe("registry", () => {
     mkdirSync(specsDir, { recursive: true });
     writeFileSync(
       file,
-      `import { test } from "${resolve(import.meta.dirname, "..", "..", "dist", "index.js")}";\ntest("bad", null);\n`,
+      `import { test } from "${pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href}";\ntest("bad", null);\n`,
       "utf-8",
     );
     const summary = await run(options(file));

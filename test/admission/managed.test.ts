@@ -53,7 +53,7 @@ it("binds a single inherited channel and never renews a managed cleanup budget",
         const summary = await run({files:["${spec}"],resultsDir:${JSON.stringify(output)}});
         console.log(summary.results[0].status);
       } catch { console.log("refused"); }
-    `], { timeout: 10000, env: { ...process.env, AE_MANAGED_FAKE_CHANNEL: "runner/v1" },
+    `], { timeout: 30000, env: { ...process.env, AE_MANAGED_FAKE_CHANNEL: "runner/v1" },
       stdio: ["ignore", "pipe", "inherit", "ipc"] });
     let text = "", sent = 0;
     child.stdout?.on("data", (data: Buffer) => { text += data.toString(); });

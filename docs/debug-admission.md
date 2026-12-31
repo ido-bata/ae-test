@@ -69,6 +69,21 @@ with a `RouteAdmissionError`. The refusal is reported in `report.json` as
 `failure.admission` (route + reason), distinct from a test failure and
 from a skip: nothing was launched.
 
+Route entries may additionally scope `arch`; when several entries match a
+platform/arch pair the most specific one decides, and equally specific
+duplicates refuse as ambiguous. An `arch`-less entry never overrides a
+measured-unknown sibling — qualification is only as wide as its evidence
+(ae-test #207).
+
+The in-AE receiver transport selects its route from the ownership
+contract it declares **before** launch via `ownershipMode()`: `attached`
+admits `transport:in-ae-receiver`, `owned` admits
+`transport:in-ae-receiver-owned`. A transport that cannot declare its
+mode — an ae-a8n too old to expose `ownershipMode()`, a throwing probe,
+or an unrecognized value — has no qualified route and is refused before
+admission or launch; there is no implicit fallback to the attached
+route.
+
 Every `qualified` route must also carry the structured `hardTimeout`
 contract in `.config/debug-routes.json`: `osProcess` states whether the route
 spawns an OS process, and an OS-process route must additionally declare
@@ -93,6 +108,13 @@ the run's gate via `RouteGate.closureResidual`:
   prove the owned population is gone. `zero` is reserved for closure
   proven by an independent verifier (e.g. a watchdog verdict from the
   ae-a8n execution boundary).
+- Both receiver routes instead classify closure from the transport's
+  verdict (`closureVerdict()` + quarantine/requalify + bound instance).
+  On the owned route `quit: false` is `present` — the session reports
+  its owned host still runs; on the attached route `quit` carries no
+  information at all. The owned route additionally requires every
+  captured owned pid (spawned AE + watchdog) to verify dead after close;
+  a survivor or an unanswerable probe keeps the residual `unknown`.
 
 `present`/`unknown` quarantines the gate — every later session in the
 run is refused. Re-admission takes `RouteGate.reconcile(evidence)`,
@@ -106,6 +128,8 @@ un-quarantine.
 | --- | --- | --- |
 | `run()` / CLI with fake transport (`--fake-host`, `host: "fake"`) | `runner-fake-host` | `qualified` — in-process transport, no OS process |
 | `run()` / CLI without fake transport (default = real AE) | `runner-real-host` | `unknown` — BLOCKED |
+| `run()` / CLI `--transport in-ae-receiver` (attached) | `transport:in-ae-receiver` | scoped per OS/arch/AE-version/candidate — `qualified` on darwin/arm64 (AE 26.5.3x9) and win32/x64 (AE 2026 26.5.4x3); `unknown` elsewhere |
+| `run()` / CLI `--transport in-ae-receiver --receiver-owned-instance` | `transport:in-ae-receiver-owned` | scoped per OS/arch/candidate — `qualified` on win32/x64 (packed-candidate CLI proof, ae-test #207); `unknown` elsewhere |
 | `examples/real-host/` (incl. `activateAfterEffects` OS-level GUI activation) | `example-real-host-consumer` | `unqualified` — BLOCKED |
 | GUI observation / action backend | `gui-backend` | `unqualified` — none exists; ae-test asserts through ae-a8n session evidence and snapshots only |
 | OS-level / foreground input | `foreground-input` | `unqualified` — never a fallback |

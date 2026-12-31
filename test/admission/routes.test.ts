@@ -27,6 +27,7 @@ import {
   ROUTE_RUNNER_FAKE_HOST,
   ROUTE_RUNNER_REAL_HOST,
   ROUTE_RUNNER_RECEIVER,
+  ROUTE_RUNNER_RECEIVER_OWNED,
   run,
 } from "../../dist/index.js";
 import type { RouteRecord, RunOptions } from "../../dist/index.js";
@@ -131,10 +132,28 @@ describe("parseRouteRecord", () => {
 describe("the shipped route record", () => {
   const gate = RouteGate.bundled();
 
-  it("qualifies only the in-process fake host and the in-AE receiver", () => {
+  it("qualifies only the in-process fake host and the measured receiver scopes", () => {
     // Admitting is exercised through run(); a qualified route does not throw.
     expect(() => gate.admit(ROUTE_RUNNER_FAKE_HOST)).not.toThrow();
-    expect(() => gate.admit(ROUTE_RUNNER_RECEIVER)).not.toThrow();
+    // The receiver route is qualified only inside its measured scopes:
+    // darwin/arm64 (AE 26.5.3x9) and win32/x64 (uuu-win AE 26.5.4x3).
+    // Everywhere else — including linux CI — it must refuse.
+    const receiverQualified =
+      (process.platform === "darwin" && process.arch === "arm64") ||
+      (process.platform === "win32" && process.arch === "x64");
+    if (receiverQualified) {
+      expect(() => gate.admit(ROUTE_RUNNER_RECEIVER)).not.toThrow();
+    } else {
+      expect(() => gate.admit(ROUTE_RUNNER_RECEIVER)).toThrow(RouteAdmissionError);
+    }
+    // The owned route is qualified only on win32/x64 — the packed-
+    // candidate CLI proof scope (ae-test #207). Everywhere else it
+    // must refuse.
+    if (process.platform === "win32" && process.arch === "x64") {
+      expect(() => gate.admit(ROUTE_RUNNER_RECEIVER_OWNED)).not.toThrow();
+    } else {
+      expect(() => gate.admit(ROUTE_RUNNER_RECEIVER_OWNED)).toThrow(RouteAdmissionError);
+    }
   });
 
   it("denies the real-host route (NOT_RUN) and every GUI/input route", () => {
@@ -209,6 +228,52 @@ describe("hardTimeout contract", () => {
     if (!admission.admit) {
       expect(admission.reason).toContain("unknown");
     }
+  });
+});
+
+describe("route scope matching (OS/arch)", () => {
+  const scoped = (
+    id: string,
+    platform: "any" | NodeJS.Platform,
+    arch: string | undefined,
+    qualification: "qualified" | "unqualified" | "unknown",
+  ): RouteRecord["routes"][number] => ({
+    ...route(id, qualification),
+    platform,
+    ...(arch === undefined ? {} : { arch }),
+  });
+
+  it("admits only inside the declared arch scope", () => {
+    const rec = record(
+      scoped(ROUTE_RUNNER_RECEIVER, "win32", "x64", "qualified"),
+      scoped(ROUTE_RUNNER_RECEIVER, "win32", undefined, "unknown"),
+    );
+    expect(admitRoute(rec, "win32", ROUTE_RUNNER_RECEIVER, "x64").admit).toBe(true);
+    const arm = admitRoute(rec, "win32", ROUTE_RUNNER_RECEIVER, "arm64");
+    expect(arm.admit).toBe(false);
+    if (!arm.admit) expect(arm.reason).toContain("unknown");
+    // A platform with no entry at all refuses as unlisted.
+    expect(admitRoute(rec, "linux", ROUTE_RUNNER_RECEIVER, "x64").admit).toBe(false);
+  });
+
+  it("lets a specific unknown override a qualified generic entry", () => {
+    const rec = record(
+      scoped(ROUTE_RUNNER_RECEIVER, "any", undefined, "qualified"),
+      scoped(ROUTE_RUNNER_RECEIVER, "win32", "arm64", "unknown"),
+    );
+    expect(admitRoute(rec, "win32", ROUTE_RUNNER_RECEIVER, "x64").admit).toBe(true);
+    expect(admitRoute(rec, "win32", ROUTE_RUNNER_RECEIVER, "arm64").admit).toBe(false);
+    expect(admitRoute(rec, "darwin", ROUTE_RUNNER_RECEIVER, "arm64").admit).toBe(true);
+  });
+
+  it("refuses equally specific duplicate scopes as ambiguous", () => {
+    const rec = record(
+      scoped(ROUTE_RUNNER_RECEIVER, "win32", "x64", "qualified"),
+      scoped(ROUTE_RUNNER_RECEIVER, "win32", "x64", "unknown"),
+    );
+    const admission = admitRoute(rec, "win32", ROUTE_RUNNER_RECEIVER, "x64");
+    expect(admission.admit).toBe(false);
+    if (!admission.admit) expect(admission.reason).toContain("ambiguous");
   });
 });
 
@@ -327,6 +392,25 @@ describe("RouteGate quarantine", () => {
         closure: "unresolved",
       }),
     ).toBe("unknown");
+  });
+
+  it("reads quit on the owned receiver route but not the attached one (#207)", () => {
+    const gate = new RouteGate(record(route(ROUTE_RUNNER_RECEIVER_OWNED, "qualified")));
+    const verdict = {
+      transportKind: "in-ae-receiver",
+      instance: "receiver-1",
+      quarantine: null,
+      requalified: null,
+      closure: "clean",
+    } as const;
+    // The owned route owns a process: quit:false is the host reporting it
+    // still runs — "present" regardless of what the verdict claims.
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER_OWNED, false, verdict)).toBe("present");
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER_OWNED, true, verdict)).toBe("zero");
+    // The attached route never quits a host it does not own: quit carries
+    // no information and the verdict alone decides.
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER, false, verdict)).toBe("zero");
+    expect(gate.closureResidual(ROUTE_RUNNER_RECEIVER, true, verdict)).toBe("zero");
   });
 
   it("reconcile requires closure evidence and records what it was conditioned on", () => {
@@ -477,7 +561,13 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
   class ReceiverKindTransport implements HostTransport {
     readonly kind = "in-ae-receiver";
     readonly #inner = new FakeAfterEffectsTransport();
-    ownershipKind: "attached" | "unknown" = "attached";
+    ownershipKind: "attached" | "unknown" | "owned" = "attached";
+    /** The configured ownership contract the fixture reads pre-launch. */
+    mode: "attached" | "owned" | "bogus" = "attached";
+
+    ownershipMode() {
+      return this.mode;
+    }
 
     available() {
       return this.#inner.available();
@@ -536,10 +626,11 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
   function receiverOptions(
     file: string,
     transport: ReceiverKindTransport,
+    routeId: string = ROUTE_RUNNER_RECEIVER,
   ): RunOptions {
     return options(file, {
       transport,
-      routeGate: new RouteGate(record(route(ROUTE_RUNNER_RECEIVER, "qualified"))),
+      routeGate: new RouteGate(record(route(routeId, "qualified"))),
     });
   }
 
@@ -548,6 +639,53 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
     const summary = await run(receiverOptions(spec, new ReceiverKindTransport()));
     expect(summary.results[0]?.status).toBe("passed");
     expect(summary.results[0]?.cleanup?.status).toBe("ok");
+  });
+
+  it("routes an owned-declared transport to the owned route (ae-test #207)", async () => {
+    const spec = writeSpec("receiver-owned.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.mode = "owned";
+    transport.ownershipKind = "owned";
+    const summary = await run(
+      receiverOptions(spec, transport, ROUTE_RUNNER_RECEIVER_OWNED),
+    );
+    expect(summary.results[0]?.status).toBe("passed");
+    expect(summary.results[0]?.cleanup?.status).toBe("ok");
+  });
+
+  it("refuses a receiver transport that cannot declare ownershipMode", async () => {
+    const spec = writeSpec("receiver-undeclared.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    // An ae-a8n too old to declare the contract: no route, no fallback.
+    (transport as { ownershipMode?: unknown }).ownershipMode = undefined;
+    const summary = await run(receiverOptions(spec, transport));
+    const result = summary.results[0];
+    expect(result?.status).toBe("failed");
+    expect(result?.failure?.name).toBe("RouteAdmissionError");
+    expect(result?.failure?.admission?.reason).toContain("ownershipMode");
+  });
+
+  it("refuses a receiver transport declaring an unknown ownership mode", async () => {
+    const spec = writeSpec("receiver-bogus.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.mode = "bogus";
+    const summary = await run(receiverOptions(spec, transport));
+    expect(summary.results[0]?.failure?.name).toBe("RouteAdmissionError");
+    expect(summary.results[0]?.failure?.admission?.reason).toContain("ownership mode");
+  });
+
+  it("refuses an owned-declared transport when only the attached route is qualified", async () => {
+    const spec = writeSpec("receiver-owned-unqualified.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.mode = "owned";
+    transport.ownershipKind = "owned";
+    // The gate record qualifies the ATTACHED route only: the owned route
+    // id has no entry, so admission refuses before launch.
+    const summary = await run(receiverOptions(spec, transport));
+    expect(summary.results[0]?.failure?.name).toBe("RouteAdmissionError");
+    expect(summary.results[0]?.failure?.admission?.route).toBe(
+      ROUTE_RUNNER_RECEIVER_OWNED,
+    );
   });
 
   it("still refuses unknown ownership on the receiver route", async () => {

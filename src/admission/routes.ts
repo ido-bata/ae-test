@@ -20,6 +20,13 @@ export type ExecutionRoute = {
   readonly id: string;
   /** Platforms this route applies to; "any" matches every platform. */
   readonly platform: NodeJS.Platform | "any";
+  /**
+   * Process architectures this route applies to ("x64", "arm64", ...).
+   * Absent means every architecture. A qualification is only as wide as
+   * its evidence: an unmeasured arch is refused, not inherited from a
+   * sibling entry (ae-test #207).
+   */
+  readonly arch?: string;
   /** Code entrypoint that performs the admitted execution. */
   readonly entrypoint: string;
   /**
@@ -96,6 +103,10 @@ export function parseRouteRecord(raw: string): RouteRecord {
     if (platform !== "any" && typeof platform !== "string") {
       throw new Error(`route ${String(entry["id"])}: platform must be a string or "any"`);
     }
+    const arch = entry["arch"];
+    if (arch !== undefined && typeof arch !== "string") {
+      throw new Error(`route ${String(entry["id"])}: arch must be a string`);
+    }
     const hardTimeout = entry["hardTimeout"];
     if (
       hardTimeout !== undefined &&
@@ -111,6 +122,7 @@ export function parseRouteRecord(raw: string): RouteRecord {
     routes.push({
       id: entry["id"],
       platform: platform as ExecutionRoute["platform"],
+      ...(typeof arch === "string" ? { arch } : {}),
       entrypoint: entry["entrypoint"],
       containment: entry["containment"],
       deadline: entry["deadline"],
@@ -135,30 +147,56 @@ export function loadRouteRecord(path: string): RouteRecord {
 }
 
 /**
- * Decides whether `routeId` may execute on `platform`. Fails closed: a
- * missing route, an "unknown"/"unqualified" qualification, or a platform
- * mismatch all refuse before anything is launched.
+ * How specifically an entry scopes the current host: a concrete platform
+ * beats "any", a declared arch beats an undeclared one. The most specific
+ * matching entry decides — a qualified generic entry must never override
+ * a measured-unknown specific one.
+ */
+function specificity(route: ExecutionRoute): number {
+  return (route.platform === "any" ? 0 : 1) + (route.arch === undefined ? 0 : 1);
+}
+
+/**
+ * Decides whether `routeId` may execute on `platform`/`arch`. Fails
+ * closed: a missing route, an "unknown"/"unqualified" qualification, an
+ * ambiguous scope, or a platform/arch mismatch all refuse before
+ * anything is launched.
  */
 export function admitRoute(
   record: RouteRecord,
   platform: NodeJS.Platform,
   routeId: string,
+  arch: string = process.arch,
 ): RouteAdmission {
-  const route = record.routes.find(
-    (entry) => entry.id === routeId && (entry.platform === "any" || entry.platform === platform),
+  const matches = record.routes.filter(
+    (entry) =>
+      entry.id === routeId &&
+      (entry.platform === "any" || entry.platform === platform) &&
+      (entry.arch === undefined || entry.arch === arch),
   );
-  if (route === undefined) {
+  if (matches.length === 0) {
     return {
       admit: false,
-      reason: `no route record entry for "${routeId}" on ${platform}`,
+      reason: `no route record entry for "${routeId}" on ${platform}/${arch}`,
     };
   }
-  if (route.qualification !== "qualified") {
+  const best = Math.max(...matches.map(specificity));
+  const route = matches.filter((entry) => specificity(entry) === best);
+  if (route.length !== 1) {
     return {
       admit: false,
       reason:
-        `route "${routeId}" is ${route.qualification} on ${platform}` +
-        (route.blockedReason === undefined ? "" : `: ${route.blockedReason}`),
+        `route "${routeId}" has ${route.length} equally specific record ` +
+        `entries on ${platform}/${arch}; the scope is ambiguous`,
+    };
+  }
+  const selected = route[0] as ExecutionRoute;
+  if (selected.qualification !== "qualified") {
+    return {
+      admit: false,
+      reason:
+        `route "${routeId}" is ${selected.qualification} on ${platform}/${arch}` +
+        (selected.blockedReason === undefined ? "" : `: ${selected.blockedReason}`),
     };
   }
   // A qualified route must carry the structured hard-timeout contract.
@@ -166,7 +204,7 @@ export function admitRoute(
   // deadline enforcer and non-escape containment — a qualified claim
   // without them is refused here even if the record was hand-built and
   // never passed through parseRouteRecord.
-  const ht = route.hardTimeout;
+  const ht = selected.hardTimeout;
   if (ht === undefined) {
     return {
       admit: false,
@@ -185,5 +223,5 @@ export function admitRoute(
         `nonEscapeContainment=${ht.nonEscapeContainment}`,
     };
   }
-  return { admit: true, route };
+  return { admit: true, route: selected };
 }

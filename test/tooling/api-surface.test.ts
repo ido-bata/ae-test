@@ -39,6 +39,7 @@ const PUBLIC_EXPORTS = [
   "ROUTE_RUNNER_FAKE_HOST",
   "ROUTE_RUNNER_REAL_HOST",
   "ROUTE_RUNNER_RECEIVER",
+  "ROUTE_RUNNER_RECEIVER_OWNED",
   "RouteAdmissionError",
   "RouteGate",
   "SnapshotStore",

@@ -21,6 +21,7 @@ import {
   ROUTE_RUNNER_FAKE_HOST,
   ROUTE_RUNNER_REAL_HOST,
   ROUTE_RUNNER_RECEIVER,
+  ROUTE_RUNNER_RECEIVER_OWNED,
   type ReceiverClosureVerdict,
 } from "./admission/route-gate.js";
 import {
@@ -179,6 +180,45 @@ export type DelegatedFixtureOptions = Omit<
   readonly pendingRecoveryDelegation?: typeof EXTERNAL_ADMISSION;
 };
 
+/**
+ * Picks the qualified route for an in-AE receiver transport from the
+ * ownership contract it declares (ae-test #207). The transport must say
+ * which contract it was configured for BEFORE launch — `ownership()`
+ * only reports the spawned process afterwards, so it cannot choose the
+ * route. An undeclared or unknown mode gets no route: there is no
+ * implicit fallback to the attached route.
+ */
+function receiverRouteFor(
+  transport: HostTransport,
+): { readonly routeId?: string; readonly refusal?: string } {
+  const probe = transport as unknown as { ownershipMode?: () => unknown };
+  if (typeof probe.ownershipMode !== "function") {
+    return {
+      refusal:
+        "the in-AE receiver transport does not declare ownershipMode(); " +
+        "an ae-a8n build that cannot say whether it is attached or owned " +
+        "has no qualified route",
+    };
+  }
+  let mode: unknown;
+  try {
+    mode = probe.ownershipMode();
+  } catch {
+    return { refusal: "the receiver transport's ownershipMode() probe threw" };
+  }
+  if (mode === "owned") {
+    return { routeId: ROUTE_RUNNER_RECEIVER_OWNED };
+  }
+  if (mode === "attached") {
+    return { routeId: ROUTE_RUNNER_RECEIVER };
+  }
+  return {
+    refusal:
+      `the receiver transport declared an unknown ownership mode ` +
+      `${JSON.stringify(mode)}`,
+  };
+}
+
 export class TestFixture {
   readonly #options: DelegatedFixtureOptions;
   readonly #info: TestInfo;
@@ -197,6 +237,14 @@ export class TestFixture {
   #revoked = false;
   readonly #routeGate: RouteGate;
   readonly #routeId: string;
+  /**
+   * Set when the injected receiver transport cannot declare which
+   * ownership contract it was configured for (ae-test #207). An
+   * undeclared mode can never be matched to a qualified route — there
+   * is no implicit fallback to the attached route — so `session()`
+   * refuses before launch instead of guessing.
+   */
+  readonly #receiverOwnershipRefusal: string | undefined;
   #pendingClaim: PendingRecoveryClaimId | undefined;
   /**
    * Set when a launch rejected with the host started or unproven (issue
@@ -211,12 +259,18 @@ export class TestFixture {
     this.#info = info;
     this.#options = options;
     this.#routeGate = options.routeGate ?? RouteGate.bundled();
+    const receiverRoute =
+      options.transport !== undefined &&
+      options.transport.kind === RECEIVER_TRANSPORT_KIND
+        ? receiverRouteFor(options.transport)
+        : undefined;
     this.#routeId =
       options.transport === undefined
         ? ROUTE_RUNNER_REAL_HOST
         : options.transport.kind === FAKE_TRANSPORT_KIND
           ? ROUTE_RUNNER_FAKE_HOST
-          : `transport:${options.transport.kind}`;
+          : (receiverRoute?.routeId ?? `transport:${options.transport.kind}`);
+    this.#receiverOwnershipRefusal = receiverRoute?.refusal;
     mkdirSync(info.outputDir, { recursive: true });
   }
 
@@ -276,6 +330,15 @@ export class TestFixture {
       // transport before anything launches. An unqualified, unknown or
       // unlisted route — including any transport kind this runner does not
       // recognize — is refused here, distinct from a test failure.
+      // A receiver transport that cannot declare its ownership contract
+      // has no qualified route at all — refuse before admission or
+      // launch rather than guessing attached (ae-test #207).
+      if (this.#receiverOwnershipRefusal !== undefined) {
+        throw new RouteAdmissionError(
+          this.#routeId,
+          this.#receiverOwnershipRefusal,
+        );
+      }
       this.#routeGate.admit(this.#routeId);
       if (this.#launchUnreconciled) {
         throw new RouteAdmissionError(
@@ -647,7 +710,12 @@ export class TestFixture {
   ): Promise<"gone" | "present" | "unknown"> {
     const pids = verdict?.ownedPids;
     if (pids === undefined || pids.length === 0) return "gone";
-    const deadline = Date.now() + Math.min(timeoutMs ?? 5_000, 5_000);
+    // The watchdog only exits after it observes the owned AE gone on its
+    // own poll cycle, so the bound must outlast a graceful AE shutdown
+    // plus one watchdog period — 5s proved marginal on uuu-win (a
+    // just-finished wedged job slowed the quit past it). The loop still
+    // returns early the moment every pid verifies dead.
+    const deadline = Date.now() + Math.min(timeoutMs ?? 30_000, 30_000);
     const alive = new Set(pids);
     while (alive.size > 0) {
       for (const pid of [...alive]) {

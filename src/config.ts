@@ -34,6 +34,21 @@ export const DEFAULT_SPEC_PATTERNS: readonly string[] = [
 export type AeTestHost = "real" | "fake";
 
 /**
+ * In-AE receiver transport selection (ae-test #207). Mirrors the CLI
+ * `--receiver-*` flags; every field is forwarded to
+ * `InAeReceiverTransport` unchanged. `ownedInstance` is the explicit
+ * owned-route selection — it spawns and owns a dedicated After Effects
+ * and is never implied by the attached defaults.
+ */
+export type AeTestReceiverConfig = {
+  readonly ownedInstance?: boolean;
+  readonly channelDir?: string;
+  readonly instance?: string;
+  readonly aeVersion?: string;
+  readonly pluginArtifact?: string;
+};
+
+/**
  * Suite circuit-breaker overrides (Issue #149). Each field replaces the
  * corresponding DEFAULT_CIRCUIT_BREAKER_LIMITS value; absent fields keep
  * their defaults. The decision model itself lives in circuit-breaker.ts —
@@ -71,6 +86,7 @@ export type AeTestConfig = {
    * are ae-a8n's.
    */
   readonly authorization?: LaunchOptions["authorization"];
+  readonly receiver?: AeTestReceiverConfig;
   readonly circuitBreaker?: AeTestCircuitBreakerConfig;
 };
 
@@ -133,6 +149,7 @@ const KNOWN_KEYS = new Set([
   "installDir",
   "hostEnv",
   "authorization",
+  "receiver",
   "circuitBreaker",
 ]);
 
@@ -218,6 +235,10 @@ function validateConfig(raw: unknown, path: string): AeTestConfig {
     config.authorization = validateAuthorization(record.authorization, path);
   }
 
+  if (record.receiver !== undefined) {
+    config.receiver = validateReceiver(record.receiver, path);
+  }
+
   if (record.circuitBreaker !== undefined) {
     config.circuitBreaker = validateCircuitBreaker(record.circuitBreaker, path);
   }
@@ -259,6 +280,53 @@ function validateAuthorization(
       throw new ConfigError(`config ${path}: "authorization.${key}" must be a boolean`);
     }
     out[key] = value;
+  }
+  return out;
+}
+
+const RECEIVER_KEYS = new Set([
+  "ownedInstance",
+  "channelDir",
+  "instance",
+  "aeVersion",
+  "pluginArtifact",
+]);
+
+function validateReceiver(
+  raw: unknown,
+  path: string,
+): AeTestReceiverConfig {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ConfigError(`config ${path}: "receiver" must be an object`);
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!RECEIVER_KEYS.has(key)) {
+      throw new ConfigError(
+        `config ${path}: "receiver" has unknown key "${key}". ` +
+          `Known keys: ${[...RECEIVER_KEYS].sort().join(", ")}`,
+      );
+    }
+  }
+  const out: { -readonly [K in keyof AeTestReceiverConfig]?: AeTestReceiverConfig[K] } = {};
+  if (record.ownedInstance !== undefined) {
+    if (typeof record.ownedInstance !== "boolean") {
+      throw new ConfigError(
+        `config ${path}: "receiver.ownedInstance" must be a boolean`,
+      );
+    }
+    out.ownedInstance = record.ownedInstance;
+  }
+  for (const key of ["channelDir", "instance", "aeVersion", "pluginArtifact"] as const) {
+    const value = record[key];
+    if (value !== undefined) {
+      if (typeof value !== "string" || value.length === 0) {
+        throw new ConfigError(
+          `config ${path}: "receiver.${key}" must be a non-empty string`,
+        );
+      }
+      out[key] = value;
+    }
   }
   return out;
 }

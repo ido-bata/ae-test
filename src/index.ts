@@ -142,6 +142,7 @@ export {
   ROUTE_RUNNER_FAKE_HOST,
   ROUTE_RUNNER_REAL_HOST,
   ROUTE_RUNNER_RECEIVER,
+  ROUTE_RUNNER_RECEIVER_OWNED,
 } from "./admission/route-gate.js";
 export type { ReceiverClosureVerdict, RouteResidual } from "./admission/route-gate.js";
 export { admitRoute, loadRouteRecord, parseRouteRecord } from "./admission/routes.js";
