@@ -410,8 +410,7 @@ describe("a breaking environment leaves within bounded time", () => {
 describe("interruption is not environment damage", () => {
   it("reports the in-flight test interrupted and blocks the rest without touching the breaker", async () => {
     const controller = new AbortController();
-    setTimeout(() => controller.abort(), 200);
-    const summary = await run({
+    const pending = run({
       files: [spec(["await new Promise(() => {});", undefined, undefined])],
       resultsDir,
       projectsDir: projectDir,
@@ -420,6 +419,18 @@ describe("interruption is not environment damage", () => {
       drainTimeoutMs: 100,
       signal: controller.signal,
     });
+    // Abort only once the first body is actually in flight: a fixed
+    // delay can fire during launch on a slow host and leave no running
+    // test to interrupt.
+    const startedDeadline = Date.now() + 10_000;
+    while (!bodies().includes("t1")) {
+      if (Date.now() >= startedDeadline) {
+        throw new Error("first spec body never started");
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
+    controller.abort();
+    const summary = await pending;
 
     expect(summary.results[0]?.status).toBe("interrupted");
     expect(statuses(summary).slice(1)).toEqual(["blocked", "blocked"]);
