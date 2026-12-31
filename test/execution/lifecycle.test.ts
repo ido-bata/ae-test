@@ -58,6 +58,7 @@ beforeEach(() => {
   writeFileSync(join(projectDir, "fixture.aep"), "placeholder");
   for (const key of [
     "__gate",
+    "__entered",
     "__gate2",
     "__gate3",
     "__body2started",
@@ -322,7 +323,7 @@ describe("an interrupted run", () => {
     const file = writeSpec(
       "three.spec.ts",
       `
-test("first", async ({ ae }) => { await ae.version(); await globalThis.__gate; });
+test("first", async ({ ae }) => { await ae.version(); globalThis.__entered = (globalThis.__entered ?? 0) + 1; await globalThis.__gate; });
 test("second", async ({ ae }) => { await ae.version(); });
 test("third", async ({ ae }) => { await ae.version(); });
 `,
@@ -340,8 +341,18 @@ test("third", async ({ ae }) => { await ae.version(); });
         timeoutMs: 30_000,
       }),
     );
-    // Let the first test reach its body, then interrupt.
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
+    (globalThis as { __entered?: number }).__entered = 0;
+    // Wait until the first test is parked at the gate — a fixed sleep
+    // races spec transform and fixture launch under parallel load.
+    const enteredDeadline = monotonicNowMs() + 30_000;
+    while (((globalThis as { __entered?: number }).__entered ?? 0) < 1) {
+      if (monotonicNowMs() > enteredDeadline) {
+        controller.abort();
+        await pending;
+        throw new Error("first test never reached its body");
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 20));
+    }
     controller.abort();
     const summary = await pending;
 
@@ -582,6 +593,11 @@ test("second", async ({ ae }) => { await ae.version(); });
     // subtraction would refuse even a responsive spec before launch; the
     // reserve is proportional so three quarters of the budget always
     // remains for work and a quarter for the return path (issue #189).
+    // On Windows, spec transform and fixture setup under full-suite
+    // parallel load can spend several hundred ms before the first body
+    // runs, so the same 1 : 1.2 : 2 shape is kept with doubled headroom;
+    // POSIX keeps the literal #189 numbers.
+    const budgetScale = process.platform === "win32" ? 2 : 1;
     const passFile = writeSpec(
       "short-budget-pass.spec.ts",
       `
@@ -591,7 +607,11 @@ test("ok", async () => {
 `,
     );
     const passTransport = new CountingLaunchTransport();
-    const passDeadline = deadlineIn(1_000, 1_200, 2_000);
+    const passDeadline = deadlineIn(
+      1_000 * budgetScale,
+      1_200 * budgetScale,
+      2_000 * budgetScale,
+    );
     const passSummary = await run(
       options(passFile, { transport: passTransport, deadline: passDeadline }),
     );
@@ -620,7 +640,11 @@ test("hangs", async ({ ae }) => {
     );
     (globalThis as { __shortBodies?: number }).__shortBodies = 0;
     const hangTransport = new NeverLaunchTransport();
-    const hangDeadline = deadlineIn(1_000, 1_200, 2_000);
+    const hangDeadline = deadlineIn(
+      1_000 * budgetScale,
+      1_200 * budgetScale,
+      2_000 * budgetScale,
+    );
     const hangSummary = await run(
       options(hangFile, { transport: hangTransport, deadline: hangDeadline }),
     );
