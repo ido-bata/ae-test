@@ -9,7 +9,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -60,6 +60,7 @@ beforeEach(() => {
     "__gate",
     "__gate2",
     "__gate3",
+    "__body2started",
     "__late",
     "__late2",
     "__late3",
@@ -1008,9 +1009,13 @@ test("hangs", async () => { await globalThis.__gate3; });
       "unwritable-store.spec.ts",
       `test("first", async ({ ae }) => { await ae.version(); });`,
     );
-    // Readable but unwritable: a deferred recovery could not leave a
-    // cross-process hold, so admission fails before any launch (issue #192).
-    chmodSync(pendingDir, 0o555);
+    // A marker root that is a regular file: a deferred recovery could
+    // not leave a cross-process hold, so admission fails before any
+    // launch (issue #192). chmod cannot express an unwritable directory
+    // on Windows, and a file root is the same fail-closed shape.
+    const blocker = join(pendingDir, "blocker");
+    writeFileSync(blocker, "x", "utf-8");
+    process.env.AE_TEST_PENDING_DIR = blocker;
     try {
       const transport = new CountingLaunchTransport();
       const summary = await run(options(file, { transport }));
@@ -1020,7 +1025,7 @@ test("hangs", async () => { await globalThis.__gate3; });
         /unwritable/,
       );
     } finally {
-      chmodSync(pendingDir, 0o755);
+      process.env.AE_TEST_PENDING_DIR = pendingDir;
     }
     // Restored store: the same run admits and passes — normal control.
     const admittedDir = mkdtempSync(join(tmpdir(), "ae-test-store-ok-"));
@@ -1486,6 +1491,7 @@ test("the next test runs clean", async () => {
       "drain-zombie.spec.ts",
       `
 test("settles during the drain", async ({ ae }) => {
+  globalThis.__body2started = true;
   await globalThis.__gate2;
   try {
     await ae.version();
@@ -1511,7 +1517,18 @@ test("the next test observes the refusal", async () => {
     const pending = run(
       options(file, { drainTimeoutMs: 2_000, timeoutMs: 100, signal: controller.signal }),
     );
-    // Let the body time out, then release it inside the drain window.
+    // Anchor to body start, not run() start: launch jitter must not let
+    // the release beat the body's own 100 ms budget. Once the body is
+    // running, wait past that budget, then release inside the drain.
+    const startedDeadline = Date.now() + 10_000;
+    while (
+      !(globalThis as { __body2started?: boolean }).__body2started
+    ) {
+      if (Date.now() >= startedDeadline) {
+        throw new Error("spec body never started");
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    }
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
     release();
     const summary = await pending;

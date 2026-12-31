@@ -10,7 +10,6 @@
  */
 
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -358,10 +357,12 @@ describe("fail-closed admission", () => {
   });
 
   it("refuses acquisition when the store cannot accept a claim", () => {
-    // Readable directory, unwritable: a run that cannot leave a hold must
-    // be refused before launch — admission without ownership is no
-    // admission at all.
-    chmodSync(markerDir, 0o555);
+    // A regular file where the route's claim directory must be: the
+    // store is readable but cannot accept a claim, so acquisition must
+    // refuse — admission without ownership is no admission at all.
+    // (chmod cannot express an unwritable directory on Windows.)
+    const blocker = join(markerDir, "route-n");
+    writeFileSync(blocker, "x", "utf-8");
     try {
       const acquired = acquire("route-n");
       expect("reason" in acquired).toBe(true);
@@ -369,9 +370,9 @@ describe("fail-closed admission", () => {
         expect(acquired.reason).toContain("unwritable");
       }
     } finally {
-      chmodSync(markerDir, 0o755);
+      rmSync(blocker);
     }
-    // Once writable again, acquisition succeeds — and leaves its own
+    // With the blocker gone, acquisition succeeds — and leaves its own
     // claim behind, released explicitly.
     const acquired = acquire("route-n");
     expect("claim" in acquired).toBe(true);

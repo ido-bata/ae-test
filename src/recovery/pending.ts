@@ -35,6 +35,7 @@
 
 import { randomBytes } from "node:crypto";
 import {
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -234,6 +235,18 @@ function scanRouteClaims(
   excludeClaimId: string | undefined,
 ): string | undefined {
   const dir = routeDir(routeId);
+  // Windows reports ENOENT (not ENOTDIR) when a path component is a
+  // regular file, so an ENOENT from readdir below is only "no claims"
+  // when the marker root itself is absent or a directory.
+  try {
+    if (!lstatSync(markerDir()).isDirectory()) {
+      return storeReason(routeId);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return storeReason(routeId);
+    }
+  }
   // readdirSync, not existsSync: a missing directory is ENOENT (no
   // claims), while EACCES/ENOTDIR/permission denials must refuse —
   // existsSync reports those as "absent" and would fail open.
