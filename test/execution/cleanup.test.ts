@@ -11,6 +11,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { HostOwnership } from "@ido-bata/ae-a8n";
@@ -60,7 +61,7 @@ test(${JSON.stringify(name)}, async ({ ae }) => {
 });`;
   writeFileSync(
     path,
-    `import { test } from "${resolve(import.meta.dirname, "..", "..", "dist", "index.js")}";\n` +
+    `import { test } from "${pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href}";\n` +
       body("first") +
       body("second", secondThrows) +
       body("third"),

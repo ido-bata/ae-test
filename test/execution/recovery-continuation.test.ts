@@ -13,6 +13,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { FakeAfterEffectsTransport } from "@ido-bata/ae-a8n/testing";
@@ -53,7 +54,7 @@ afterEach(() => {
   }
 });
 
-const DIST_URL = resolve(import.meta.dirname, "..", "..", "dist", "index.js");
+const DIST_URL = pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href;
 
 /**
  * A spec of `count` tests named t1..tN. Each body records its name and
