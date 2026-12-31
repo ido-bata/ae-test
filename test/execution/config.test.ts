@@ -41,10 +41,10 @@ const CLI = resolve(import.meta.dirname, "..", "..", "dist", "cli.js");
 const DIST_URL = pathToFileURL(resolve(import.meta.dirname, "..", "..", "dist", "index.js")).href;
 
 // `returnedAtMs` is stamped inside the runner after the final report
-// write, so a loaded scheduler can push the stamp a few ms past the
-// nominal caller deadline; receipt assertions carry a small slack
-// (issue #189).
-const RECEIPT_DEADLINE_SLACK_MS = 50;
+// write, so a loaded scheduler can push the stamp past the nominal caller
+// deadline by the housekeeping tail; receipt assertions carry a slack
+// kept below the tightest caller→stop gap (issue #189).
+const RECEIPT_DEADLINE_SLACK_MS = 150;
 
 let dir: string;
 

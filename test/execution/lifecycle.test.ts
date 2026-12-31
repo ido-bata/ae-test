@@ -125,11 +125,13 @@ class SlowLaunchTransport extends FakeAfterEffectsTransport {
 }
 
 // `returnedAtMs` is stamped inside run() after the final report write, so
-// a loaded scheduler can push the stamp a few ms past the nominal caller
-// deadline. The contract under test is a bounded return inside the
-// deadline — not zero-tail housekeeping — so receipt assertions carry a
-// small slack (issue #189).
-const RECEIPT_DEADLINE_SLACK_MS = 50;
+// a loaded scheduler can push the stamp past the nominal caller deadline
+// by the housekeeping tail (observed ~120ms under full-suite parallel
+// load on Windows). The contract under test is a bounded return inside
+// the deadline — not zero-tail housekeeping — so receipt assertions
+// carry a slack kept below the tightest caller→stop gap (200ms) used by
+// these budgets (issue #189).
+const RECEIPT_DEADLINE_SLACK_MS = 150;
 
 function deadlineIn(callerMs: number, stopMs: number, recoveryMs: number): RunDeadline {
   const now = monotonicNowMs();
