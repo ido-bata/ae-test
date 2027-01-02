@@ -589,6 +589,10 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
     }
     ownedPid: number | null = null;
     watchdogPid: number | null = null;
+    /** Overrides for the receiver provenance probes (issue #216). */
+    attestationResult: Record<string, unknown> | undefined;
+    boundInstanceResult: string | null = "receiver-test-instance";
+    closureResult: { readonly kind: string } | undefined;
 
     ownedProcess() {
       if (this.ownedPid === null) return null;
@@ -603,7 +607,7 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
       return { pid: this.watchdogPid };
     }
     attestation() {
-      return this.#inner.attestation();
+      return this.attestationResult ?? this.#inner.attestation();
     }
     close() {
       return this.#inner.close();
@@ -613,13 +617,13 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
       return null;
     }
     boundInstance() {
-      return "receiver-test-instance";
+      return this.boundInstanceResult;
     }
     requalify() {
       return Promise.resolve(true);
     }
     closureVerdict() {
-      return { kind: "clean" };
+      return this.closureResult ?? { kind: "clean" };
     }
   }
 
@@ -729,5 +733,191 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
     expect(second.results[0]?.failure?.name).toBe("RouteAdmissionError");
     expect(second.results[0]?.failure?.admission?.reason).toContain("quarantined");
     gate.reconcile("operator verified the owned pid exited");
+  });
+
+  /**
+   * A complete receiver attestation: the fields `#receiverFacts` needs to
+   * judge provenance "real" (ae-test #216). Individual cases override one
+   * field to prove each missing or forged piece stays "unknown".
+   */
+  function receiverAttestation(
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      platform: { os: process.platform, arch: process.arch },
+      executionMode: "local",
+      sessionUid: null,
+      receiverPlugin: {
+        pluginVersion: "0.9.0",
+        buildSha256: "a".repeat(64),
+      },
+      ...overrides,
+    };
+  }
+
+  it("records receiver provenance 'real' from a complete attestation (#216)", async () => {
+    const spec = writeSpec("receiver-prov-real.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.attestationResult = receiverAttestation();
+    const summary = await run(receiverOptions(spec, transport));
+    expect(summary.results[0]?.status).toBe("passed");
+    const receiver = summary.results[0]?.session?.receiver;
+    expect(receiver?.provenance).toBe("real");
+    expect(receiver?.provenanceDetail).toBeNull();
+    expect(receiver?.ownershipMode).toBe("attached");
+    expect(receiver?.targetInstance).toBe("receiver-test-instance");
+    expect(receiver?.platform).toEqual({
+      os: process.platform,
+      arch: process.arch,
+    });
+    expect(receiver?.pluginVersion).toBe("0.9.0");
+    expect(receiver?.pluginBuildSha256).toBe("a".repeat(64));
+    expect(receiver?.ownedPid).toBeNull();
+    expect(receiver?.watchdogPid).toBeNull();
+  });
+
+  it("keeps provenance 'unknown' for every incomplete or forged attestation (#216)", async () => {
+    const cases: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+      ["empty", {}],
+      ["foreign-platform", receiverAttestation({ platform: { os: "linux", arch: "x64" } })],
+      ["no-plugin", receiverAttestation({ receiverPlugin: null })],
+      [
+        "bad-digest",
+        receiverAttestation({
+          receiverPlugin: { pluginVersion: "0.9.0", buildSha256: "not-a-sha256" },
+        }),
+      ],
+      ["remote-exec", receiverAttestation({ executionMode: "remote" })],
+    ];
+    for (const [index, [label, attestation]] of cases.entries()) {
+      const spec = writeSpec(`receiver-prov-${index}.spec.ts`, PASSING_SPEC);
+      const transport = new ReceiverKindTransport();
+      transport.attestationResult = attestation;
+      const summary = await run(receiverOptions(spec, transport));
+      // The test itself still passes — provenance gates conformance
+      // promotion, never the run.
+      expect(summary.results[0]?.status, label).toBe("passed");
+      const receiver = summary.results[0]?.session?.receiver;
+      expect(receiver?.provenance, label).toBe("unknown");
+      expect(receiver?.provenanceDetail, label).not.toBeNull();
+    }
+  });
+
+  it("keeps provenance 'unknown' when no receiver instance is bound (#216)", async () => {
+    const spec = writeSpec("receiver-prov-unbound.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.attestationResult = receiverAttestation();
+    transport.boundInstanceResult = null;
+    const summary = await run(receiverOptions(spec, transport));
+    const receiver = summary.results[0]?.session?.receiver;
+    expect(receiver?.provenance).toBe("unknown");
+    expect(receiver?.provenanceDetail).toContain("no receiver instance");
+  });
+
+  it("proves the owned route 'real' only with an owned pid, and annotates the claim (#216)", async () => {
+    const spec = writeSpec("receiver-owned-prov.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.mode = "owned";
+    transport.ownershipKind = "owned";
+    transport.attestationResult = receiverAttestation();
+    transport.ownedPid = 999_999; // never a live pid
+    transport.watchdogPid = 999_998;
+    const summary = await run(
+      receiverOptions(spec, transport, ROUTE_RUNNER_RECEIVER_OWNED),
+    );
+    const receiver = summary.results[0]?.session?.receiver;
+    expect(receiver?.provenance).toBe("real");
+    expect(receiver?.ownershipMode).toBe("owned");
+    expect(receiver?.ownedPid).toBe(999_999);
+    expect(receiver?.watchdogPid).toBe(999_998);
+  });
+
+  it("keeps the owned route 'unknown' when the transport attests no owned pid (#216)", async () => {
+    const spec = writeSpec("receiver-owned-nopid.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.mode = "owned";
+    transport.ownershipKind = "owned";
+    transport.attestationResult = receiverAttestation();
+    const summary = await run(
+      receiverOptions(spec, transport, ROUTE_RUNNER_RECEIVER_OWNED),
+    );
+    const receiver = summary.results[0]?.session?.receiver;
+    expect(receiver?.provenance).toBe("unknown");
+    expect(receiver?.provenanceDetail).toContain("no owned process");
+  });
+
+  it("annotates an unreconciled owned claim with owned-process evidence (#216)", async () => {
+    const spec = writeSpec("receiver-owned-claim.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.mode = "owned";
+    transport.ownershipKind = "owned";
+    transport.ownedPid = 999_999;
+    transport.watchdogPid = 999_998;
+    // An in-flight job at close leaves closure "unknown": the claim
+    // settles unreconciled and keeps refusing — but now carries the
+    // evidence a later generation can re-verify.
+    transport.closureResult = { kind: "in-flight" };
+    const gate = new RouteGate(
+      record(route(ROUTE_RUNNER_RECEIVER_OWNED, "qualified")),
+    );
+    const summary = await run(options(spec, { transport, routeGate: gate }));
+    expect(summary.results[0]?.cleanup?.status).toBe("failed");
+
+    const claimsDir = join(dir, "claims", "transport-in-ae-receiver-owned");
+    const files = readdirSync(claimsDir).filter((name) => name.endsWith(".json"));
+    expect(files).toHaveLength(1);
+    const marker = JSON.parse(
+      readFileSync(join(claimsDir, files[0]!), "utf-8"),
+    ) as {
+      outcome?: string;
+      ownedEvidence?: {
+        ownedPids: number[];
+        boundInstance: string | null;
+        watchdogPid: number | null;
+      };
+    };
+    expect(marker.outcome).toBe("unreconciled");
+    expect(marker.ownedEvidence?.ownedPids).toEqual(
+      expect.arrayContaining([999_999, 999_998]),
+    );
+    expect(marker.ownedEvidence?.watchdogPid).toBe(999_998);
+    expect(marker.ownedEvidence?.boundInstance).toBe("receiver-test-instance");
+  });
+
+  it("keeps a held owned claim refusing while its owner generation is alive (#216)", async () => {
+    // Same-process re-admission is the fail-closed case: the claim's
+    // owner pid is this very process, so `pidProvenGone` can never prove
+    // it dead and the hold stands — verified re-admission only applies
+    // to a claim whose owner actually exited (covered at the store
+    // level in pending.test.ts).
+    const spec = writeSpec("receiver-owned-held.spec.ts", PASSING_SPEC);
+    const transport = new ReceiverKindTransport();
+    transport.mode = "owned";
+    transport.ownershipKind = "owned";
+    transport.ownedPid = 999_999;
+    transport.closureResult = { kind: "in-flight" };
+    const gate = new RouteGate(
+      record(route(ROUTE_RUNNER_RECEIVER_OWNED, "qualified")),
+    );
+    await run(options(spec, { transport, routeGate: gate }));
+
+    const spec2 = writeSpec("receiver-owned-held-retry.spec.ts", PASSING_SPEC);
+    const retry = new ReceiverKindTransport();
+    retry.mode = "owned";
+    retry.ownershipKind = "owned";
+    const second = await run(
+      options(spec2, {
+        transport: retry,
+        // A fresh gate: the claim store, not this run's quarantine, is
+        // what must refuse — the next CLI invocation gets a new gate.
+        routeGate: new RouteGate(
+          record(route(ROUTE_RUNNER_RECEIVER_OWNED, "qualified")),
+        ),
+      }),
+    );
+    expect(second.results[0]?.failure?.name).toBe("RouteAdmissionError");
+    expect(second.results[0]?.failure?.admission?.reason).toContain(
+      "unreconciled ownership",
+    );
   });
 });

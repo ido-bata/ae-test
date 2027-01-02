@@ -366,6 +366,46 @@ export type SessionFacts = {
    * never treat it as real.
    */
   readonly transport?: string | null;
+  /**
+   * In-AE receiver provenance facts (ae-test #216), captured while the
+   * session was still bound — teardown clears the transport's
+   * bound-instance state, so this is the only record of which receiver
+   * generation and plug-in build the session actually talked to. Present
+   * only on the `in-ae-receiver` route; every field is the transport's own
+   * attestation or null when it cannot say. `provenance` is the fixture's
+   * verdict — "real" only when the attestation is complete and
+   * consistent; the transport's self-declared `kind` alone never
+   * promotes. Absent means no receiver attestation was recorded, which
+   * conformance treats as unproven, never real.
+   */
+  readonly receiver?: {
+    readonly provenance: "real" | "unknown";
+    /** Why provenance stayed unknown; null when `provenance` is "real". */
+    readonly provenanceDetail: string | null;
+    /** The ownership contract the transport declared pre-launch. */
+    readonly ownershipMode: "attached" | "owned" | null;
+    /** The receiver instance the session bound to (heartbeat `instance`). */
+    readonly targetInstance: string | null;
+    /** Host os/arch the transport attested, in process vocabulary. */
+    readonly platform: {
+      readonly os: string;
+      readonly arch: string;
+    } | null;
+    /** The plug-in version its heartbeat reported. */
+    readonly pluginVersion: string | null;
+    /**
+     * SHA-256 of the loaded plug-in executable the heartbeat self-computed
+     * — the same digest the artifact manifest binds when
+     * `pluginArtifact` was configured (ae-a8n #729).
+     */
+    readonly pluginBuildSha256: string | null;
+    /** The dedicated After Effects pid on the owned route; null attached. */
+    readonly ownedPid: number | null;
+    /** The orphan-reclaim watchdog pid on the owned route, when armed. */
+    readonly watchdogPid: number | null;
+    readonly executionMode: string | null;
+    readonly sessionUid: number | null;
+  };
 };
 
 export type TestFailure = {

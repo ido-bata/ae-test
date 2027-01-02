@@ -15,7 +15,12 @@ import {
   loadCapabilityCatalog,
   run,
 } from "../../dist/index.js";
-import type { ConformanceReport, RunSummary, TestResult } from "../../dist/index.js";
+import type {
+  ConformanceReport,
+  RunSummary,
+  SessionFacts,
+  TestResult,
+} from "../../dist/index.js";
 
 const SPEC = resolve(import.meta.dirname, "..", "..", "fixtures", "plugin-render.spec.ts");
 const PROJECTS_DIR = resolve(import.meta.dirname, "..", "..", "fixtures");
@@ -81,6 +86,40 @@ function realSession(): NonNullable<TestResult["session"]> {
     extensions: [],
     fixtures: [],
     transport: "script-invocation",
+  };
+}
+
+function receiverFacts(
+  overrides: Partial<NonNullable<SessionFacts["receiver"]>> = {},
+): NonNullable<SessionFacts["receiver"]> {
+  return {
+    provenance: "real",
+    provenanceDetail: null,
+    ownershipMode: "attached",
+    targetInstance: "receiver-instance-1",
+    platform: { os: "win32", arch: "x64" },
+    pluginVersion: "0.9.0",
+    pluginBuildSha256: "a".repeat(64),
+    ownedPid: null,
+    watchdogPid: null,
+    executionMode: "local",
+    sessionUid: null,
+    ...overrides,
+  };
+}
+
+function receiverSession(
+  receiver?: NonNullable<SessionFacts["receiver"]>,
+): NonNullable<TestResult["session"]> {
+  return {
+    launched: true,
+    uid: 501,
+    asid: 1,
+    ae: { version: "26.5", build: "89" },
+    extensions: [],
+    fixtures: [],
+    transport: "in-ae-receiver",
+    ...(receiver === undefined ? {} : { receiver }),
   };
 }
 
@@ -191,6 +230,86 @@ describe("conformance classification", () => {
       ]),
     );
     expect(declaredReal.ok).toBe(false);
+  });
+
+  it("promotes an in-AE receiver session only on its recorded provenance verdict (#216)", () => {
+    // A genuine receiver session: the fixture judged the transport's
+    // attestation complete and consistent, so a "real" declaration
+    // promotes to real-host-verified and the record carries the facts.
+    const genuine = reportFor(
+      [result({ session: receiverSession(receiverFacts()) })],
+      { host: "real" },
+    );
+    const genuineRecord = genuine.records[0];
+    expect(genuineRecord?.classification).toBe("real-host-verified");
+    expect(genuineRecord?.result).toBe("PASS");
+    expect(genuineRecord?.verification).toBe("verified-real-host");
+    expect(genuineRecord?.env.transportKind).toBe("in-ae-receiver");
+    expect(genuineRecord?.env.receiver?.provenance).toBe("real");
+    expect(genuineRecord?.env.receiver?.targetInstance).toBe("receiver-instance-1");
+    expect(genuine.ok).toBe(true);
+
+    // The same transport kind with an "unknown" verdict — the shape the
+    // #721 Windows acceptance recorded before this fix — stays UNKNOWN
+    // and fails the expectation, with the judge's detail on the
+    // diagnostic.
+    const unattested = reportFor(
+      [
+        result({
+          session: receiverSession(
+            receiverFacts({
+              provenance: "unknown",
+              provenanceDetail: "the plug-in did not attest an executable digest",
+            }),
+          ),
+        }),
+      ],
+      { host: "real" },
+    );
+    const unattestedRecord = unattested.records[0];
+    expect(unattestedRecord?.classification).toBe("unknown");
+    expect(unattestedRecord?.result).toBe("UNKNOWN");
+    expect(unattestedRecord?.catalogBinding).toBeNull();
+    expect(unattestedRecord?.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "host-provenance-unknown",
+          severity: "error",
+          detail: expect.stringContaining("executable digest"),
+        }),
+        expect.objectContaining({ code: "conformance-expectation-mismatch" }),
+      ]),
+    );
+    expect(unattested.ok).toBe(false);
+  });
+
+  it("never promotes a receiver session recorded before provenance facts existed (#216)", () => {
+    // The pre-#216 report shape: transport "in-ae-receiver" but no
+    // `receiver` block at all. Absence is unproven, never real — this is
+    // exactly the record the #721 acceptance produced.
+    const legacy = reportFor(
+      [result({ session: receiverSession() })],
+      { host: "real" },
+    );
+    const record = legacy.records[0];
+    expect(record?.classification).toBe("unknown");
+    expect(record?.result).toBe("UNKNOWN");
+    expect(record?.env.receiver).toBeNull();
+    expect(record?.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "host-provenance-unknown" }),
+      ]),
+    );
+    expect(legacy.ok).toBe(false);
+  });
+
+  it("keeps env.receiver null on non-receiver transports", () => {
+    const fake = reportFor([result()]).records[0];
+    expect(fake?.env.receiver).toBeNull();
+    const real = reportFor([result({ session: realSession() })], {
+      host: "real",
+    }).records[0];
+    expect(real?.env.receiver).toBeNull();
   });
 
   it("keeps refused, unknown, blocked and not-run distinct", () => {

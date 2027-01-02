@@ -26,12 +26,16 @@ import {
 } from "./admission/route-gate.js";
 import {
   acquireRouteClaim,
+  annotateRouteClaim,
   EXTERNAL_ADMISSION,
+  heldClaimOwnedGenerationGone,
   releaseActivePendingRecovery,
   releasePendingRecovery,
   settlePendingRecovery as settleClaimOutcome,
+  type ClaimOwnedEvidence,
   type PendingRecoveryClaimId,
 } from "./recovery/pending.js";
+import { monotonicNowMs } from "./recovery/clock.js";
 import {
   launchRejectionMayHaveStartedHost,
   type LaunchRejectionEvidence,
@@ -359,12 +363,24 @@ export class TestFixture {
         this.#options.pendingRecoveryDelegation !== EXTERNAL_ADMISSION &&
         this.#pendingClaim === undefined
       ) {
-        const acquired = acquireRouteClaim({
-          routeId: this.#routeId,
-          testId: this.#info.id,
-          pid: process.pid,
-          outputDir: this.#info.outputDir,
-        });
+        const acquired = acquireRouteClaim(
+          {
+            routeId: this.#routeId,
+            testId: this.#info.id,
+            pid: process.pid,
+            outputDir: this.#info.outputDir,
+          },
+          // Verified re-admission (issue #216): only the owned receiver
+          // route supplies this — it is the one route whose claims carry
+          // owned-process evidence a later generation can re-verify.
+          // Every other route keeps the documented operator reconcile.
+          this.#routeId === ROUTE_RUNNER_RECEIVER_OWNED
+            ? {
+                reconcileHeld: (held) =>
+                  heldClaimOwnedGenerationGone(held.record),
+              }
+            : {},
+        );
         if ("reason" in acquired) {
           throw new RouteAdmissionError(this.#routeId, acquired.reason);
         }
@@ -437,8 +453,80 @@ export class TestFixture {
         throw new HostNotOwnedError(ownership.kind, ownership.evidence, close);
       }
       this.#session = session;
+      this.#annotateOwnedClaimEvidence();
     }
     return this.#session;
+  }
+
+  /**
+   * Records the owned processes this session proved onto its route claim
+   * (issue #216). Only the owned receiver route qualifies: its transport
+   * reports the dedicated After Effects pid and its watchdog, and a later
+   * generation can re-verify them dead through `pidProvenGone` — the same
+   * OS probe teardown's owned-residual check uses. Without this evidence
+   * a claim that outlives its owner can never be auto-reconciled and
+   * stays the documented operator hold. Best-effort: a probe that cannot
+   * answer simply records less, never blocks the launch.
+   */
+  #annotateOwnedClaimEvidence(): void {
+    if (this.#routeId !== ROUTE_RUNNER_RECEIVER_OWNED || this.#pendingClaim === undefined) {
+      return;
+    }
+    const transport = this.#options.transport;
+    if (transport === undefined || transport.kind !== RECEIVER_TRANSPORT_KIND) {
+      return;
+    }
+    const probe = transport as unknown as {
+      ownedProcess?: () => {
+        readonly pid?: unknown;
+        readonly startedAt?: unknown;
+        readonly identity?: unknown;
+        readonly executable?: unknown;
+        readonly jobName?: unknown;
+        readonly jobBirthFileTime?: unknown;
+      } | null;
+      ownedWatchdog?: () => { readonly pid?: unknown } | null;
+      boundInstance?: () => unknown;
+      attestation?: () => {
+        readonly receiverPlugin?: {
+          readonly pluginVersion?: unknown;
+          readonly buildSha256?: unknown;
+        } | null;
+      };
+    };
+    const owned = safeProbe(() => probe.ownedProcess?.());
+    const watchdog = safeProbe(() => probe.ownedWatchdog?.());
+    const ownedPid = pidOf(owned?.pid);
+    const watchdogPid = pidOf(watchdog?.pid);
+    const ownedPids = [...new Set([ownedPid, watchdogPid].filter((p): p is number => p !== null))];
+    if (ownedPids.length === 0) {
+      return;
+    }
+    const bound = safeProbe(() => probe.boundInstance?.());
+    const plugin = safeProbe(() => probe.attestation?.()?.receiverPlugin ?? null);
+    const evidence: ClaimOwnedEvidence = {
+      ownedPids,
+      ownedProcess:
+        owned === null || owned === undefined || ownedPid === null
+          ? null
+          : {
+              pid: ownedPid,
+              startedAt: typeof owned.startedAt === "number" ? owned.startedAt : 0,
+              ...(typeof owned.identity === "string" ? { identity: owned.identity } : {}),
+              executable: typeof owned.executable === "string" ? owned.executable : "",
+              ...(typeof owned.jobName === "string" ? { jobName: owned.jobName } : {}),
+              ...(typeof owned.jobBirthFileTime === "string"
+                ? { jobBirthFileTime: owned.jobBirthFileTime }
+                : {}),
+            },
+      watchdogPid,
+      boundInstance: typeof bound === "string" && bound.length > 0 ? bound : null,
+      pluginVersion: typeof plugin?.pluginVersion === "string" ? plugin.pluginVersion : null,
+      pluginBuildSha256:
+        typeof plugin?.buildSha256 === "string" ? plugin.buildSha256 : null,
+      recordedAtMs: monotonicNowMs(),
+    };
+    annotateRouteClaim(this.#pendingClaim, evidence);
   }
 
   /**
@@ -781,6 +869,7 @@ export class TestFixture {
         ae = null;
       }
     }
+    const receiver = this.#receiverFacts(session);
     return {
       launched: session !== undefined,
       uid,
@@ -789,6 +878,101 @@ export class TestFixture {
       extensions: declaredExtensions(session),
       fixtures: [...this.#fixtures],
       transport: this.#transportKind(),
+      ...(receiver === undefined ? {} : { receiver }),
+    };
+  }
+
+  /**
+   * Receiver-route provenance facts for `report.json` and conformance
+   * (ae-test #216). Read while the session is still bound — `boundInstance`
+   * and the quarantine state are cleared by `disconnect()`, so this is the
+   * only point the target generation can be named. Every probe is guarded:
+   * a transport that cannot answer records nulls, and `provenance` stays
+   * "unknown" — the self-declared `kind` string alone never promotes.
+   */
+  #receiverFacts(
+    session: AfterEffects | undefined,
+  ): SessionFacts["receiver"] {
+    const transport = this.#options.transport;
+    if (
+      session === undefined ||
+      transport === undefined ||
+      transport.kind !== RECEIVER_TRANSPORT_KIND
+    ) {
+      return undefined;
+    }
+    const probe = transport as unknown as {
+      ownershipMode?: () => unknown;
+      boundInstance?: () => unknown;
+      attestation?: () => {
+        readonly platform?: { readonly os?: unknown; readonly arch?: unknown } | null;
+        readonly executionMode?: unknown;
+        readonly sessionUid?: unknown;
+        readonly receiverPlugin?: {
+          readonly pluginVersion?: unknown;
+          readonly buildSha256?: unknown;
+        } | null;
+      };
+      ownedProcess?: () => { readonly pid?: unknown } | null;
+      ownedWatchdog?: () => { readonly pid?: unknown } | null;
+    };
+    const ownershipMode = safeProbe(() => probe.ownershipMode?.());
+    const mode =
+      ownershipMode === "attached" || ownershipMode === "owned"
+        ? ownershipMode
+        : null;
+    const bound = safeProbe(() => probe.boundInstance?.());
+    const targetInstance =
+      typeof bound === "string" && bound.length > 0 ? bound : null;
+    const attestation = safeProbe(() => probe.attestation?.()) ?? {};
+    const attestedPlatform = attestation.platform ?? null;
+    const platform =
+      typeof attestedPlatform?.os === "string" &&
+      typeof attestedPlatform?.arch === "string"
+        ? { os: attestedPlatform.os, arch: attestedPlatform.arch }
+        : null;
+    const plugin = attestation.receiverPlugin ?? null;
+    const pluginVersion =
+      typeof plugin?.pluginVersion === "string" && plugin.pluginVersion.length > 0
+        ? plugin.pluginVersion
+        : null;
+    const pluginBuildSha256 =
+      typeof plugin?.buildSha256 === "string" &&
+      SHA256_RE.test(plugin.buildSha256)
+        ? plugin.buildSha256
+        : null;
+    const owned = safeProbe(() => probe.ownedProcess?.());
+    const watchdog = safeProbe(() => probe.ownedWatchdog?.());
+    const ownedPid = pidOf(owned?.pid);
+    const watchdogPid = pidOf(watchdog?.pid);
+    const executionMode =
+      typeof attestation.executionMode === "string"
+        ? attestation.executionMode
+        : null;
+    const sessionUid =
+      typeof attestation.sessionUid === "number" ? attestation.sessionUid : null;
+    const { provenance, detail } = judgeReceiverProvenance({
+      routeId: this.#routeId,
+      ownershipMode: mode,
+      targetInstance,
+      platform,
+      pluginVersion,
+      pluginBuildSha256,
+      ownedPid,
+      executionMode,
+    });
+    return {
+      provenance,
+      provenanceDetail: detail,
+      ownershipMode: mode,
+      targetInstance,
+      platform,
+      pluginVersion,
+      pluginBuildSha256,
+      ownedPid: mode === "owned" ? ownedPid : null,
+      watchdogPid: mode === "owned" ? watchdogPid : null,
+      executionMode,
+      sessionUid,
     };
   }
 
@@ -954,6 +1138,87 @@ export class TestFixture {
 
 function listOrNone(entries: readonly string[]): string {
   return entries.length === 0 ? "(none)" : entries.join(", ");
+}
+
+/** A transport probe that must never throw into the caller; null on failure. */
+function safeProbe<T>(probe: () => T): T | null {
+  try {
+    return probe();
+  } catch {
+    return null;
+  }
+}
+
+/** A positive integer pid from an untyped probe answer, or null. */
+function pidOf(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+}
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+type ReceiverProvenanceInput = {
+  readonly routeId: string;
+  readonly ownershipMode: "attached" | "owned" | null;
+  readonly targetInstance: string | null;
+  readonly platform: { readonly os: string; readonly arch: string } | null;
+  readonly pluginVersion: string | null;
+  readonly pluginBuildSha256: string | null;
+  readonly ownedPid: number | null;
+  readonly executionMode: string | null;
+};
+
+/**
+ * The provenance verdict for an in-AE receiver session (ae-test #216).
+ * "real" requires the transport's own attestation to be complete and
+ * consistent — a declared ownership mode matching the qualified route, a
+ * bound receiver instance, a host platform that is this machine, a
+ * plug-in build identity in the manifest-bound digest format, local
+ * execution mode, and an owned pid on the owned route. The transport's
+ * self-declared `kind` string contributes nothing: a forged or
+ * unattested receiver records "unknown" with the first failed check as
+ * the detail, and conformance never promotes it.
+ */
+function judgeReceiverProvenance(input: ReceiverProvenanceInput): {
+  readonly provenance: "real" | "unknown";
+  readonly detail: string | null;
+} {
+  const unknown = (detail: string) => ({ provenance: "unknown" as const, detail });
+  if (input.ownershipMode === null) {
+    return unknown("the receiver transport did not declare an ownership mode");
+  }
+  if (
+    (input.routeId === ROUTE_RUNNER_RECEIVER_OWNED && input.ownershipMode !== "owned") ||
+    (input.routeId === ROUTE_RUNNER_RECEIVER && input.ownershipMode !== "attached")
+  ) {
+    return unknown(
+      `ownership mode "${input.ownershipMode}" does not match route "${input.routeId}"`,
+    );
+  }
+  if (input.targetInstance === null) {
+    return unknown("no receiver instance was bound");
+  }
+  if (
+    input.platform === null ||
+    input.platform.os !== process.platform ||
+    input.platform.arch !== process.arch
+  ) {
+    return unknown("the attested host platform does not match this machine");
+  }
+  if (input.pluginVersion === null) {
+    return unknown("the plug-in did not report a version");
+  }
+  if (input.pluginBuildSha256 === null) {
+    return unknown("the plug-in did not attest an executable digest");
+  }
+  if (input.executionMode !== "local") {
+    return unknown("the transport did not attest local execution");
+  }
+  if (input.routeId === ROUTE_RUNNER_RECEIVER_OWNED && input.ownedPid === null) {
+    return unknown("the owned route attested no owned process");
+  }
+  return { provenance: "real", detail: null };
 }
 
 /**

@@ -133,6 +133,20 @@ host を quit させたか」であり host の生死の証明ではない: `unk
 green を real host の verified と読み替えてはならない
 （[verification.md](verification.md) の taxonomy が正本）。
 
+`in-ae-receiver` transport の session は `session.receiver` に receiver
+provenance facts を記録する（#216）: bind した receiver instance、
+transport が attest した platform、plug-in version と executable
+digest、宣言した ownership mode、owned route の AE/watchdog pid。
+`provenance` は fixture が session bind 中に attestation を読んで下した
+判定で、`real` は ownership mode が route と一致・instance bind・
+platform がこのマシンと一致・plug-in digest が SHA-256 形式・local
+execution・（owned route では）owned pid の報告、の全てを満たす時だけ。
+transport の自己申告 `kind` だけでは昇格しない。conformance record の
+`env.receiver` に同じ facts が残り、`hostProvenance` はこの記録済み判定
+だけを見る — `host: "real"` 宣言の下で `provenance` が `unknown` または
+facts 欠落（#216 以前の record 形状）なら classification は UNKNOWN の
+まま `conformance-expectation-mismatch` で fail する。
+
 ### Capability evidence の粒度
 
 conformance record の `result` / `classification` / `verification` は **test
