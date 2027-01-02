@@ -779,7 +779,9 @@ describe("the in-AE receiver route's attached ownership (issue #207)", () => {
   it("keeps provenance 'unknown' for every incomplete or forged attestation (#216)", async () => {
     const cases: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
       ["empty", {}],
-      ["foreign-platform", receiverAttestation({ platform: { os: "linux", arch: "x64" } })],
+      // Foreign on every host this suite can run on — a fixed "linux"
+      // would BE the platform on Linux CI.
+      ["foreign-platform", receiverAttestation({ platform: { os: "plan9", arch: "x64" } })],
       ["no-plugin", receiverAttestation({ receiverPlugin: null })],
       [
         "bad-digest",
