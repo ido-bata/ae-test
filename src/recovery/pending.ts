@@ -91,12 +91,51 @@ export type PendingRecoveryClaimId = {
 
 type MarkerPhase = "run" | "recovery";
 
-type MarkerRecord = PendingRecoveryClaim & {
+/**
+ * Owned-generation evidence a claim carries for verified re-admission
+ * (issue #216). Written by the owning run once launch proves the owned
+ * processes — never by hand — so a later generation can decide, from the
+ * record alone, whether the owning After Effects generation and every
+ * process it spawned are provably gone. `ownedPids` lists every pid the
+ * transport reported owning (the dedicated AE and its watchdog);
+ * `ownedProcess` keeps the full identity for evidence. A claim without
+ * this evidence can never be auto-reconciled: re-admission stays the
+ * documented operator act.
+ */
+export type ClaimOwnedEvidence = {
+  readonly ownedPids: readonly number[];
+  readonly ownedProcess?: {
+    readonly pid: number;
+    readonly startedAt: number;
+    readonly identity?: string | undefined;
+    readonly executable: string;
+    readonly jobName?: string | undefined;
+    readonly jobBirthFileTime?: string | undefined;
+  } | null;
+  readonly watchdogPid?: number | null;
+  readonly boundInstance?: string | null;
+  readonly pluginVersion?: string | null;
+  readonly pluginBuildSha256?: string | null;
+  readonly recordedAtMs: number;
+};
+
+export type MarkerRecord = PendingRecoveryClaim & {
   readonly schema: "ae-test.pending-recovery/v1" | "ae-test.pending-recovery/v2";
   readonly claimId?: string;
   readonly phase?: MarkerPhase;
   outcome?: "recovered" | "unreconciled" | "quarantined";
   finishedAtMs?: number;
+  ownedEvidence?: ClaimOwnedEvidence;
+};
+
+/**
+ * A held claim as the acquisition scan sees it: the validated record plus
+ * the claim identity a reconcile must settle — exactly this generation,
+ * never a neighbouring file (issue #192/#216).
+ */
+export type HeldClaimRecord = {
+  readonly claim: PendingRecoveryClaimId;
+  readonly record: MarkerRecord;
 };
 
 function safeRoute(routeId: string): string {
@@ -229,10 +268,19 @@ function storeReason(routeId: string): string {
  * other than `excludeClaimId`. Every present entry holds the route:
  * a valid claim describes its owner, anything else is corrupt. Returns
  * the refusal reason, or undefined when the route is free.
+ *
+ * `reconcileHeld` is the acquisition path's verified re-admission hook
+ * (issue #216): for each valid held claim it may prove — from evidence
+ * the record itself carries — that the owning generation is gone. A
+ * proven claim is settled "recovered" through the same settle the
+ * deferred tracker uses and the scan continues; an unproven, absent, or
+ * throwing verdict keeps the hold exactly as before. Corrupt and legacy
+ * records are never eligible: they cannot carry verifiable evidence.
  */
 function scanRouteClaims(
   routeId: string,
   excludeClaimId: string | undefined,
+  reconcileHeld?: (held: HeldClaimRecord) => boolean,
 ): string | undefined {
   const dir = routeDir(routeId);
   // Windows reports ENOENT (not ENOTDIR) when a path component is a
@@ -273,6 +321,26 @@ function scanRouteClaims(
     if (!validClaimRecord(record, routeId, claimId)) {
       return corruptReason(path, routeId);
     }
+    const held: HeldClaimRecord = {
+      claim: { routeId, claimId },
+      record,
+    };
+    if (reconcileHeld !== undefined) {
+      let proven = false;
+      try {
+        proven = reconcileHeld(held);
+      } catch {
+        proven = false;
+      }
+      if (proven) {
+        // Verified re-admission (issue #216): the owning generation and
+        // every process it owned are proven gone, so this generation's
+        // claim settles "recovered" — the file is removed by the same
+        // settle the deferred tracker uses, never by hand.
+        settlePendingRecovery(held.claim, "recovered");
+        continue;
+      }
+    }
     return describeHeldRecord(record, path);
   }
   // Legacy single-file layout (pre-#192): still honoured so a stale
@@ -310,6 +378,21 @@ export type AcquireClaimResult =
   | { readonly claim: PendingRecoveryClaimId }
   | { readonly reason: string };
 
+export type AcquireClaimOptions = {
+  /**
+   * Verified re-admission hook (issue #216): called for each valid held
+   * claim during the pre- and post-write scans. Return true only when
+   * the record's own evidence proves the owning generation is gone —
+   * the claim is then settled "recovered" and the scan continues.
+   * Absent or false keeps the hold; a throwing verdict is treated as
+   * false. Only the owned receiver route supplies this today: it is the
+   * one route whose claims carry owned-process evidence a later
+   * generation can re-verify. Every other route keeps the documented
+   * operator reconcile.
+   */
+  readonly reconcileHeld?: (held: HeldClaimRecord) => boolean;
+};
+
 /**
  * Claims ownership of `routeId` BEFORE launch. The claimant writes its
  * own marker first, then scans for competing holds — a newcomer that
@@ -320,11 +403,13 @@ export type AcquireClaimResult =
  */
 export function acquireRouteClaim(
   input: PendingRecoveryClaim,
+  options?: AcquireClaimOptions,
 ): AcquireClaimResult {
   const routeId = input.routeId;
+  const reconcileHeld = options?.reconcileHeld;
   // Cheap pre-scan: refuse early without writing when a hold is already
   // visible. The post-write scan below is what actually closes the race.
-  const pre = scanRouteClaims(routeId, undefined);
+  const pre = scanRouteClaims(routeId, undefined, reconcileHeld);
   if (pre !== undefined) {
     return { reason: `route "${routeId}": ${pre}` };
   }
@@ -340,7 +425,7 @@ export function acquireRouteClaim(
   } catch {
     return { reason: storeReason(routeId) };
   }
-  const post = scanRouteClaims(routeId, claimId);
+  const post = scanRouteClaims(routeId, claimId, reconcileHeld);
   if (post !== undefined) {
     releasePendingRecovery(claim);
     return { reason: `route "${routeId}": ${post}` };
@@ -507,4 +592,85 @@ export function settlePendingRecovery(
   } catch {
     // Marker bookkeeping never fails the recovery it describes.
   }
+}
+
+/**
+ * Records owned-generation evidence on THIS claim once launch has proven
+ * the owned processes (issue #216). The rewrite preserves every existing
+ * field — phase, deadlines, outcome — exactly like `markClaimRecovery`;
+ * a record that no longer matches this claimId is left untouched, and a
+ * store failure is swallowed because annotation must never break the
+ * session it describes. Only the owned receiver route calls this: it is
+ * the one route whose transport reports owned pids a later generation
+ * can re-verify.
+ */
+export function annotateRouteClaim(
+  claim: PendingRecoveryClaimId | undefined,
+  evidence: ClaimOwnedEvidence,
+): void {
+  if (claim === undefined) {
+    return;
+  }
+  try {
+    const path = claimFilePath(claim);
+    const record = readMarkerRecord(path);
+    if (record?.claimId !== claim.claimId || record.schema !== "ae-test.pending-recovery/v2") {
+      return;
+    }
+    writeMarkerFile(path, { ...record, ownedEvidence: evidence });
+  } catch {
+    // Marker bookkeeping never fails the run it describes.
+  }
+}
+
+/**
+ * OS liveness probe for claim verification: true only when `pid` is
+ * provably gone — `kill(pid, 0)` answering ESRCH. A live process, an
+ * EPERM-protected one, or an unanswerable probe all report false, so the
+ * verdict can only ever err toward keeping the hold (fail-closed). Pid
+ * reuse cannot fake "gone": a recycled pid answers alive and refuses.
+ */
+export function pidProvenGone(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/**
+ * Whether a held claim's recorded owned-generation evidence proves the
+ * owning generation is gone (issue #216). All of the following must
+ * hold:
+ *
+ * - the record carries `ownedEvidence` with a non-empty `ownedPids`
+ *   list — written by the owning run at launch, never by hand;
+ * - the claim owner's pid (`record.pid`, the ae-test process that held
+ *   the route) is provably dead — a live owner may still be running its
+ *   own deferred recovery, and a claim without a dead owner is exactly
+ *   the "unreconciled, still owned" hold the store exists for;
+ * - every recorded owned pid — the dedicated After Effects and its
+ *   watchdog — is provably dead.
+ *
+ * `pidGone` is injectable for tests; the default is `pidProvenGone`.
+ * Anything less — missing evidence, a live or unanswerable pid, a
+ * non-receiver route that never writes evidence — returns false and the
+ * claim keeps refusing admission.
+ */
+export function heldClaimOwnedGenerationGone(
+  record: Pick<MarkerRecord, "pid" | "ownedEvidence">,
+  pidGone: (pid: number) => boolean = pidProvenGone,
+): boolean {
+  const evidence = record.ownedEvidence;
+  if (evidence === undefined || evidence.ownedPids.length === 0) {
+    return false;
+  }
+  if (!pidGone(record.pid)) {
+    return false;
+  }
+  return evidence.ownedPids.every(pidGone);
 }

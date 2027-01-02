@@ -9,10 +9,12 @@
  * forged, or unreachable state fails closed.
  */
 
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -23,9 +25,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { monotonicNowMs } from "../../src/recovery/clock.js";
 import {
   acquireRouteClaim,
+  annotateRouteClaim,
   claimPendingRecovery,
+  heldClaimOwnedGenerationGone,
   markClaimRecovery,
   pendingRecoveryReason,
+  pidProvenGone,
   releaseActivePendingRecovery,
   releasePendingRecovery,
   settlePendingRecovery,
@@ -442,5 +447,184 @@ describe("fail-closed admission", () => {
     );
     expect(pendingRecoveryReason("route-q")).toContain("corrupt");
     expect("reason" in acquire("route-q")).toBe(true);
+  });
+});
+
+/**
+ * Verified re-admission of a proven-gone owned generation (issue #216).
+ *
+ * The owned receiver route annotates its claim at launch with the owned
+ * pids it proved. When the owning ae-test process dies mid-recovery the
+ * claim would hold the route forever under the operator-only contract —
+ * these tests pin the evidence-gated path that lets a later generation
+ * settle it "recovered" itself, and every fail-closed case that must
+ * keep the hold.
+ */
+describe("verified re-admission (issue #216)", () => {
+  /** A pid that is provably dead: a child that already exited. */
+  function deadPid(): number {
+    const child = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
+    if (child.pid === undefined) {
+      throw new Error("spawnSync did not report a pid");
+    }
+    return child.pid;
+  }
+
+  function evidence(ownedPids: number[]) {
+    return { ownedPids, recordedAtMs: monotonicNowMs() };
+  }
+
+  it("pidProvenGone reports only provably-dead pids", () => {
+    expect(pidProvenGone(process.pid)).toBe(false);
+    expect(pidProvenGone(0)).toBe(false);
+    expect(pidProvenGone(-1)).toBe(false);
+    expect(pidProvenGone(1.5)).toBe(false);
+    expect(pidProvenGone(deadPid())).toBe(true);
+  });
+
+  it("heldClaimOwnedGenerationGone requires evidence, a dead owner, and dead owned pids", () => {
+    const allGone = () => true;
+    const full = evidence([111, 222]);
+    // No evidence — a claim that predates #216 or never launched.
+    expect(heldClaimOwnedGenerationGone({ pid: 1 }, allGone)).toBe(false);
+    // Evidence with an empty pid list proves nothing.
+    expect(
+      heldClaimOwnedGenerationGone({ pid: 1, ownedEvidence: evidence([]) }, allGone),
+    ).toBe(false);
+    // A live owner may still be running its own deferred recovery.
+    const ownerAlive = (pid: number) => pid !== 4242;
+    expect(
+      heldClaimOwnedGenerationGone({ pid: 4242, ownedEvidence: full }, ownerAlive),
+    ).toBe(false);
+    // Every owned pid dead and the owner dead: proven gone.
+    expect(
+      heldClaimOwnedGenerationGone({ pid: 1, ownedEvidence: full }, allGone),
+    ).toBe(true);
+    // One surviving owned pid keeps the hold.
+    const ownedAlive = (pid: number) => pid !== 222;
+    expect(
+      heldClaimOwnedGenerationGone({ pid: 1, ownedEvidence: full }, ownedAlive),
+    ).toBe(false);
+  });
+
+  it("annotateRouteClaim writes evidence onto its own claim only", () => {
+    const first = acquireRouteClaim(claimInput("route-ann"));
+    if (!("claim" in first)) {
+      throw new Error("acquire failed");
+    }
+    const file = join(markerDir, "route-ann", `${first.claim.claimId}.json`);
+    annotateRouteClaim(first.claim, evidence([999_999]));
+    const record = JSON.parse(readFileSync(file, "utf-8")) as {
+      ownedEvidence?: { ownedPids: number[] };
+    };
+    expect(record.ownedEvidence?.ownedPids).toEqual([999_999]);
+
+    // A mismatched claim id and a released claim are both no-ops.
+    annotateRouteClaim(
+      { routeId: "route-ann", claimId: "not-this-claim" },
+      evidence([1]),
+    );
+    releasePendingRecovery(first.claim);
+    annotateRouteClaim(first.claim, evidence([2]));
+    expect(pendingRecoveryReason("route-ann")).toBeUndefined();
+  });
+
+  it("settles a proven-gone held claim and admits the next generation", () => {
+    // Generation A died holding the route: its owner pid is dead and its
+    // claim carries owned-process evidence.
+    const first = acquireRouteClaim(
+      claimInput("route-gone", { pid: deadPid() }),
+    );
+    if (!("claim" in first)) {
+      throw new Error("acquire failed");
+    }
+    annotateRouteClaim(first.claim, {
+      ...evidence([999_999, 999_998]),
+      boundInstance: "receiver-instance-1",
+      recordedAtMs: monotonicNowMs(),
+    });
+
+    // Without the hook the evidence alone never self-releases: the
+    // documented operator hold still refuses.
+    const naive = acquireRouteClaim(claimInput("route-gone"));
+    expect("reason" in naive).toBe(true);
+
+    // With the owned-route hook the dead owner plus dead owned pids
+    // prove the generation gone: the claim settles "recovered" through
+    // the same settle deferred recovery uses and admission proceeds.
+    const second = acquireRouteClaim(claimInput("route-gone"), {
+      reconcileHeld: (held) => heldClaimOwnedGenerationGone(held.record),
+    });
+    expect("claim" in second).toBe(true);
+    if ("claim" in second) {
+      releasePendingRecovery(second.claim);
+    }
+    expect(pendingRecoveryReason("route-gone")).toBeUndefined();
+  });
+
+  it("keeps refusing while the claim owner is still alive", () => {
+    // Same-process hold: the owner pid is this process, which can never
+    // be proven dead — the verified path must refuse exactly like the
+    // operator-only path.
+    const first = acquireRouteClaim(claimInput("route-live-owner"));
+    if (!("claim" in first)) {
+      throw new Error("acquire failed");
+    }
+    annotateRouteClaim(first.claim, evidence([999_999]));
+    const second = acquireRouteClaim(claimInput("route-live-owner"), {
+      reconcileHeld: (held) => heldClaimOwnedGenerationGone(held.record),
+    });
+    expect("reason" in second).toBe(true);
+    expect(pendingRecoveryReason("route-live-owner")).toBeDefined();
+    releasePendingRecovery(first.claim);
+  });
+
+  it("keeps refusing when an owned pid survives or evidence is absent", () => {
+    // Dead owner but no ownedEvidence: a claim that predates the
+    // annotation can never auto-reconcile.
+    const bare = acquireRouteClaim(
+      claimInput("route-bare", { pid: deadPid() }),
+    );
+    if (!("claim" in bare)) {
+      throw new Error("acquire failed");
+    }
+    const bareRetry = acquireRouteClaim(claimInput("route-bare"), {
+      reconcileHeld: (held) => heldClaimOwnedGenerationGone(held.record),
+    });
+    expect("reason" in bareRetry).toBe(true);
+    releasePendingRecovery(bare.claim);
+
+    // Dead owner and evidence, but one owned pid still alive.
+    const live = acquireRouteClaim(
+      claimInput("route-live-pid", { pid: deadPid() }),
+    );
+    if (!("claim" in live)) {
+      throw new Error("acquire failed");
+    }
+    annotateRouteClaim(live.claim, evidence([process.pid]));
+    const liveRetry = acquireRouteClaim(claimInput("route-live-pid"), {
+      reconcileHeld: (held) => heldClaimOwnedGenerationGone(held.record),
+    });
+    expect("reason" in liveRetry).toBe(true);
+    expect(pendingRecoveryReason("route-live-pid")).toBeDefined();
+    releasePendingRecovery(live.claim);
+  });
+
+  it("treats a throwing reconcile verdict as unproven", () => {
+    const first = acquireRouteClaim(
+      claimInput("route-throw", { pid: deadPid() }),
+    );
+    if (!("claim" in first)) {
+      throw new Error("acquire failed");
+    }
+    annotateRouteClaim(first.claim, evidence([999_999]));
+    const second = acquireRouteClaim(claimInput("route-throw"), {
+      reconcileHeld: () => {
+        throw new Error("probe failed");
+      },
+    });
+    expect("reason" in second).toBe(true);
+    expect(pendingRecoveryReason("route-throw")).toBeDefined();
+    releasePendingRecovery(first.claim);
   });
 });

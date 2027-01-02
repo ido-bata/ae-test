@@ -122,6 +122,24 @@ which refuses an empty assertion and records the closure evidence it
 was conditioned on (`reconcileEvidence`). There is no automatic
 un-quarantine.
 
+The per-run gate is not the only hold. A run that ends unreconciled
+also leaves a route claim in the deferred-recovery marker store, and
+that claim is what the *next* `run()`/CLI invocation meets. On
+`transport:in-ae-receiver-owned` the claim carries `ownedEvidence` —
+the owned pids the session proved at launch (the dedicated After
+Effects and its watchdog), the bound receiver instance, and the
+plug-in build identity (ae-test #216). A later generation may then
+settle such a claim `recovered` itself during acquisition, but only
+when the record's own evidence proves the owning generation gone: the
+claim owner's pid dead **and** every recorded owned pid dead, probed
+with `kill(pid, 0)` — the same OS check teardown's owned-residual
+verdict uses. A live owner (it may still be running its own deferred
+recovery), a surviving owned pid, absent or inconsistent evidence, an
+unanswerable probe, or a throwing verdict all keep the hold: the
+operator verifies closure and removes the marker, exactly as before.
+Every other route keeps the operator-only contract — no evidence is
+recorded for them, so nothing about them can auto-reconcile.
+
 ## Entry-point inventory
 
 | Entry point | Route | Status |

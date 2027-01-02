@@ -150,6 +150,27 @@ export type ConformanceRecord = {
     readonly fixtures: readonly FixtureDigest[];
     /** The transport kind the session attested, or null when unproven. */
     readonly transportKind: string | null;
+    /**
+     * In-AE receiver provenance facts the session recorded (ae-test #216):
+     * the bound instance, attested platform, plug-in build identity,
+     * ownership mode and owned pids — the evidence `hostProvenance`
+     * judged. Null on every other transport and whenever no receiver
+     * attestation was recorded; the classification never derives from
+     * the transport's self-declared kind alone.
+     */
+    readonly receiver: {
+      readonly provenance: "real" | "unknown";
+      readonly provenanceDetail: string | null;
+      readonly ownershipMode: "attached" | "owned" | null;
+      readonly targetInstance: string | null;
+      readonly platform: { readonly os: string; readonly arch: string } | null;
+      readonly pluginVersion: string | null;
+      readonly pluginBuildSha256: string | null;
+      readonly ownedPid: number | null;
+      readonly watchdogPid: number | null;
+      readonly executionMode: string | null;
+      readonly sessionUid: number | null;
+    } | null;
   };
   readonly recordedAt: string;
   readonly failure?: {

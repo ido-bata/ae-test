@@ -8,7 +8,11 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import type { ConformanceExpectation, TestResult } from "../types.js";
-import { FAKE_TRANSPORT_KIND, REAL_TRANSPORT_KIND } from "../types.js";
+import {
+  FAKE_TRANSPORT_KIND,
+  REAL_TRANSPORT_KIND,
+} from "../types.js";
+import { RECEIVER_TRANSPORT_KIND } from "../admission/route-gate.js";
 import { evaluateCompatibility } from "./conformance-compat.js";
 import {
   CONFORMANCE_RECORD_VERSION,
@@ -27,6 +31,13 @@ import {
  * built-in script transport is a real After Effects process; the in-process
  * fake is fake evidence; anything else — including a transport that cannot
  * say — has unproven provenance and must never promote.
+ *
+ * The in-AE receiver is the one injected kind that can prove a real host:
+ * its sessions carry `session.receiver` facts the fixture read from the
+ * transport's own attestation while still bound (ae-test #216). "real"
+ * requires that recorded verdict — the self-declared transport name, a
+ * missing facts block, or an incomplete/forged attestation all stay
+ * "unknown".
  */
 export type HostProvenance = "fake" | "real" | "unknown";
 
@@ -34,6 +45,9 @@ export function hostProvenance(result: TestResult): HostProvenance {
   const transport = result.session?.transport;
   if (transport === FAKE_TRANSPORT_KIND) return "fake";
   if (transport === REAL_TRANSPORT_KIND) return "real";
+  if (transport === RECEIVER_TRANSPORT_KIND) {
+    return result.session?.receiver?.provenance === "real" ? "real" : "unknown";
+  }
   return "unknown";
 }
 
@@ -177,11 +191,15 @@ export function buildRecord(
   if (sessionLaunched) {
     const provenance = hostProvenance(result);
     if (provenance === "unknown") {
+      const receiverDetail = result.session?.receiver?.provenanceDetail;
       diagnostics.push({
         severity: context.host === "real" ? "error" : "warning",
         code: "host-provenance-unknown",
         detail:
-          "the session transport kind was not recognized; fake vs real host provenance is unproven",
+          "the session transport kind was not recognized; fake vs real host provenance is unproven" +
+          (receiverDetail === null || receiverDetail === undefined
+            ? ""
+            : ` (receiver: ${receiverDetail})`),
       });
     } else if (provenance !== context.host) {
       diagnostics.push({
@@ -288,6 +306,7 @@ export function buildRecord(
       // Only a launched session attests a transport; facts recorded for a
       // failed launch claim nothing about how a host would have run.
       transportKind: sessionLaunched ? (result.session?.transport ?? null) : null,
+      receiver: sessionLaunched ? (result.session?.receiver ?? null) : null,
     },
     recordedAt: context.recordedAt,
     ...(result.failure === undefined
